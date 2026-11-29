@@ -1,0 +1,13 @@
+# SARAS robot - Python packages
+# Versions tested on x86 laptop (Python 3.14) and checked to have ready-made
+# ARM64 builds for Raspberry Pi OS 64-bit (Python 3.11 Bookworm / 3.13 Trixie).
+python-dotenv>=1.2,<2
+numpy>=2.0,<2.6
+groq>=1.7,<2              # fast AI brain + Whisper speech-to-text
+google-genai>=3.6,<4      # Gemini (backup brain)
+piper-tts==1.8.0          # offline voice (English + Hindi)
+onnxruntime==1.32.0       # engine that runs the Piper voices
+vosk==0.3.45              # offline wake word "Hey SARAS"
+spotipy>=2.26,<3          # Spotify control
+pygame-ce==2.5.8          # animated face
+opencv-python-headless==5.1.0.95  # webcam + face recognition

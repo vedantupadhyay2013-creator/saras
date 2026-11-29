@@ -1,0 +1,502 @@
+"""
+SARAS - the talking robot.  Start it with:   python -m saras.main
+
+How one conversation works:
+  1. Wait for "Hey SARAS"            (wakeword.py, offline)
+  2. Record until the user stops      (audio.py)
+  3. Speech -> text                   (stt.py,   Groq -> Gemini -> Vosk)
+  3b. Meanwhile the webcam takes one photo to see who is talking  (camera.py)
+  4. Quick commands? (music, timer, "what do you see")  (intents.py, skills.py)
+     Otherwise ask the AI              (brain.py, Groq -> Gemini)
+  5. Speak each sentence as soon as it arrives   (tts.py, Piper)
+  6. Listen a few more seconds for a follow-up question
+"""
+import argparse
+import os
+import sys
+import threading
+import time
+import traceback
+from collections import deque
+
+from . import config, health
+from .brain import Brain, ReplyParser
+from .face import FaceState
+from .intents import is_hindi, match_music_command, match_skill, offline_answer, offline_sorry
+from .memory import Memory
+from .music import MusicPlayer
+from . import skills
+from .stt import SpeechToText
+from .tts import Speaker
+
+CONFIRM = {
+    "play": ("Okay, playing {q}!", "ठीक है, {q} चला रहा हूँ!"),
+    "stop": ("Okay, stopping the music.", "ठीक है, गाना बंद कर दिया।"),
+    "pause": ("Paused.", "रोक दिया।"),
+    "resume": ("Resuming.", "फिर से चला रहा हूँ।"),
+    "next": ("Next song!", "अगला गाना!"),
+    "volume_up": ("Louder!", "आवाज़ बढ़ा दी।"),
+    "volume_down": ("A bit softer.", "आवाज़ कम कर दी।"),
+}
+MOODS = {"happy", "sad", "excited", "love", "surprised", "thinking", "sleepy", "neutral"}
+
+
+def make_clients():
+    groq_client = gemini_client = None
+    if config.GROQ_API_KEY:
+        from groq import Groq
+        groq_client = Groq(api_key=config.GROQ_API_KEY, timeout=10, max_retries=0)
+    if config.GEMINI_API_KEY:
+        from google import genai
+        gemini_client = genai.Client(api_key=config.GEMINI_API_KEY)
+    if not groq_client and not gemini_client:
+        print("WARNING: No GROQ_API_KEY or GEMINI_API_KEY in .env - SARAS can only do offline things.")
+    return groq_client, gemini_client
+
+
+class Saras:
+    def __init__(self, face, text_mode=False, wake_mode=config.WAKE_MODE):
+        self.face = face
+        self.text_mode = text_mode
+        self.wake_mode = wake_mode
+        groq_client, gemini_client = make_clients()
+
+        self.vosk_model = self.vosk_model_hi = None
+        if not text_mode:
+            from .wakeword import load_vosk_models
+            self.vosk_model, self.vosk_model_hi = load_vosk_models()
+            if self.wake_mode == "vosk" and not (self.vosk_model or self.vosk_model_hi):
+                print("[wake] Falling back to Enter-key mode.")
+                self.wake_mode = "enter"
+
+        self.memory = Memory()
+        self.brain = Brain(self.memory, groq_client, gemini_client)
+        self.stt = SpeechToText(groq_client, gemini_client, self.vosk_model)
+        self.music = MusicPlayer()
+        self.speaker = Speaker(on_start=lambda: self.face.set(state="speaking"),
+                               on_end=lambda: self.face.set(state="idle"))
+        self.mic = None
+        if not text_mode:
+            from .audio import Microphone
+            self.mic = Microphone()
+
+        self.timers = skills.Timers()
+        self.camera = self.faces = None
+        self.photo = None          # latest webcam photo
+        self.photo_time = 0.0
+        self.last_seen = {}        # name -> last time SARAS greeted them
+        if config.CAMERA_ENABLED:
+            try:
+                from .camera import Camera, FaceBook
+                self.camera = Camera()
+                self.faces = FaceBook()
+            except Exception as e:
+                print(f"[camera] Camera features off: {e}")
+
+    # ------------------------------------------------------------------ talking
+    def say(self, text):
+        print(f"{config.ROBOT_NAME}: {text}")
+        self.face.set(subtitle=text)
+        self.speaker.speak(text)
+
+    def respond(self, user_text):
+        """Answer one thing the user said."""
+        hindi = is_hindi(user_text)
+
+        # 1) Instant skills (camera, timers, voice volume) - no AI round-trip
+        skill = match_skill(user_text)
+        if skill:
+            self.do_skill(*skill, hindi=hindi)
+            return
+
+        # 2) Instant music commands
+        quick = match_music_command(user_text)
+        if quick:
+            command, query = quick
+            self.face.set(mood="excited" if command == "play" else "happy")
+            self.say(CONFIRM[command][1 if hindi else 0].format(q=query or ""))
+            if command == "play":
+                self.music.play(query)
+            else:
+                self.music.do(command)
+            return
+
+        # 3) Ask the AI, speaking sentence by sentence while it streams
+        later = self.speak_stream(self.brain.stream_reply(user_text))
+        if later is None:
+            if self.brain.last_error == "busy":
+                # Free plan limit reached for a moment - it resets within a minute
+                self.face.set(mood="thinking")
+                self.say("मैं बहुत तेज़ सोच रहा था, थोड़ा सांस लेने दो! कुछ सेकंड बाद फिर पूछो।" if hindi
+                         else "Phew, my brain needs a short break! Please ask me again in a few seconds.")
+                return
+            # AI unreachable -> offline answers
+            answer = offline_answer(user_text) or offline_sorry(user_text)
+            self.face.set(mood="sad" if answer == offline_sorry(user_text) else "happy")
+            self.say(answer)
+            return
+        self.brain.camera_note = ""  # only greet once per conversation
+
+        # 4) Things the AI asked for that happen after it finished talking
+        for kind, value in later:
+            try:
+                self.do_action(kind, value, hindi)
+            except Exception:
+                traceback.print_exc()
+
+    def speak_stream(self, pieces):
+        """Speak an AI answer while it streams in. Handles instant tags (mood,
+        memory) right away and returns the other tags to run afterwards.
+        Returns None if the AI said nothing at all."""
+        parser = ReplyParser()
+        spoken, later = [], []
+        t0 = time.time()
+
+        def handle(sentences, actions):
+            for kind, value in actions:
+                if kind == "MOOD" and value.lower() in MOODS:
+                    self.face.set(mood=value.lower())
+                elif kind == "REMEMBER":
+                    self.memory.add(value)
+                else:
+                    later.append((kind, value))
+            for sentence in sentences:
+                if not spoken and config.DEBUG:
+                    print(f"[time] first sentence after {time.time() - t0:.2f}s")
+                spoken.append(sentence)
+                self.face.set(subtitle=" ".join(spoken))
+                self.speaker.say(sentence)
+
+        got_anything = False
+        for piece in pieces:
+            got_anything = True
+            handle(*parser.feed(piece))
+        handle(*parser.finish())
+        if not got_anything:
+            return None
+        if spoken:
+            print(f"{config.ROBOT_NAME}: {' '.join(spoken)}")
+        self.speaker.end_reply()
+        self.speaker.wait()
+        return later
+
+    # ------------------------------------------------------------------- skills
+    def do_action(self, kind, value, hindi):
+        """Run a tag the AI put in its answer, e.g. [WEATHER: Delhi]."""
+        if kind == "PLAY":
+            self.music.play(value)
+        elif kind == "MUSIC":
+            self.music.do(value)
+        elif kind == "VOLUME":
+            skills.change_speaker_volume(15 if "up" in value.lower() else -15)
+        elif kind == "WEATHER":
+            self.face.set(mood="thinking")
+            self.say(skills.weather(value, hindi))
+            self.face.set(mood="happy")
+        elif kind == "TIMER":
+            if value.strip().lower() in ("cancel", "stop", "off"):
+                self.do_skill("cancel_timer", None, hindi)
+            else:
+                duration, _, label = value.partition("|")
+                seconds = skills.parse_duration(duration)
+                if seconds:
+                    self.do_skill("timer", (seconds, label.strip()), hindi, quiet=True)
+        elif kind == "LOOK":
+            self.do_skill("look", value, hindi)
+        elif kind == "LEARN_FACE":
+            self.learn_face(value, hindi)
+        elif kind == "FORGET_FACE":
+            if self.faces and self.faces.ok and self.faces.forget(value):
+                print(f"[faces] Forgot {value}")
+
+    def do_skill(self, skill, value, hindi=False, quiet=False):
+        if skill == "timer":
+            seconds, label = value
+            self.timers.add(seconds, label)
+            if not quiet:
+                self.face.set(mood="happy")
+                self.say(f"ठीक है, {skills.say_duration(seconds, True)} का टाइमर लगा दिया।" if hindi
+                         else f"Okay, timer set for {skills.say_duration(seconds)}.")
+        elif skill == "cancel_timer":
+            n = self.timers.cancel_all()
+            self.say(("टाइमर बंद कर दिया।" if hindi else "Okay, timer cancelled.") if n
+                     else ("कोई टाइमर नहीं चल रहा।" if hindi else "There's no timer running."))
+        elif skill == "voice_volume":
+            skills.change_speaker_volume(value)
+            louder = value > 0
+            self.say(("ठीक है, अब ज़ोर से बोलूँगा!" if louder else "ठीक है, धीरे बोलूँगा।") if hindi
+                     else ("Okay, is this better?" if louder else "Okay, I'll speak softer."))
+        elif skill == "look":
+            self.look_and_answer(value, hindi)
+
+    def take_photo(self, max_age=0.0):
+        """Get a webcam photo (reuse the last one if it's newer than max_age s)."""
+        if not self.camera:
+            return None
+        if self.photo is not None and time.time() - self.photo_time <= max_age:
+            return self.photo
+        photo = self.camera.capture()
+        if photo is not None:
+            self.photo, self.photo_time = photo, time.time()
+        return photo
+
+    def look_and_answer(self, question, hindi):
+        if not self.camera:
+            self.say("मेरे पास कैमरा नहीं है।" if hindi else "Sorry, I don't have a camera connected.")
+            return
+        self.face.set(state="thinking", mood="thinking")
+        photo = self.take_photo(max_age=1.0)
+        if photo is None:
+            self.face.set(mood="sad")
+            self.say("मेरा कैमरा काम नहीं कर रहा।" if hindi else "Hmm, my camera isn't working.")
+            return
+        from .camera import to_jpeg
+        if self.speak_stream(self.brain.stream_vision(question, to_jpeg(photo))) is None:
+            self.face.set(mood="sad")
+            self.say("माफ़ करना, अभी मैं ठीक से देख नहीं पा रहा।" if hindi
+                     else "Sorry, I can't see properly right now. My eyes need the internet!")
+
+    def learn_face(self, name, hindi):
+        if not (self.faces and self.faces.ok):
+            self.say("मेरे पास कैमरा नहीं है।" if hindi else "Sorry, I can't remember faces without my camera.")
+            return
+        for attempt in range(3):  # try a few photos in case of blinking/moving
+            if self.faces.learn(name, self.take_photo()):
+                self.face.set(mood="love")
+                self.last_seen[name.strip().title()] = time.time()
+                self.say(f"हो गया! अब मैं {name} को पहचान लूँगा।" if hindi else f"Got it! I'll remember your face, {name}.")
+                return
+            time.sleep(0.3)
+        self.face.set(mood="sad")
+        self.say("मुझे चेहरा ठीक से नहीं दिखा, कैमरे के सामने आओ।" if hindi
+                 else "I couldn't see your face clearly. Please look at my camera and ask again.")
+
+    def look_around(self):
+        """Runs in the background right after the wake word: take one photo
+        and tell the AI who is standing in front of SARAS."""
+        if not (self.faces and self.faces.ok):
+            return
+        try:
+            name, score = self.faces.identify(self.take_photo())
+        except Exception as e:
+            print(f"[camera] {e}")
+            return
+        if config.DEBUG:
+            print(f"[camera] sees: {name!r} (similarity {score:.2f})")
+        if name:
+            fresh = time.time() - self.last_seen.get(name, 0) > 30 * 60
+            self.last_seen[name] = time.time()
+            self.brain.camera_note = (f"Your camera recognises {name} in front of you."
+                                      + (f" Greet {name} by name." if fresh else ""))
+        elif name == "":
+            self.brain.camera_note = ("Your camera sees a person you don't know yet. If it fits, you may ask "
+                                      "their name and offer to remember their face.")
+        else:
+            self.brain.camera_note = ""
+
+    def announce_timers(self):
+        """Say "time's up" for finished timers. Returns True if it did."""
+        due = self.timers.pop_due()
+        if not due:
+            return False
+        if self.mic:
+            self.mic.muted = True
+        from .audio import beep
+        for label in due:
+            self.face.set(state="speaking", mood="surprised")
+            for _ in range(3):
+                beep(1200, 150)
+                time.sleep(0.1)
+            self.say(f"Time's up! {label}".strip() + ("!" if label else ""))
+        self.face.set(mood="happy")
+        if self.mic:
+            self.mic.muted = False
+            self.after_speaking()
+        return True
+
+    def safe_respond(self, text):
+        """respond(), but a bug or network problem never crashes SARAS."""
+        try:
+            self.respond(text)
+        except Exception:
+            traceback.print_exc()
+            self.speaker.stop()
+            self.speaker.wait()
+            self.face.set(state="idle", mood="sad")
+            self.say("Oops, something went wrong in my circuits. Please ask again!")
+
+    # ---------------------------------------------------------------- listening
+    def listen(self, start_timeout):
+        """Record the user and turn it into text. Returns '' if nothing heard."""
+        self.face.set(state="listening", subtitle="")
+        pcm = self.mic.record_utterance(start_timeout=start_timeout)
+        if pcm is None:
+            return ""
+        self.face.set(state="thinking")
+        t0 = time.time()
+        text, source = self.stt.transcribe(pcm)
+        if config.DEBUG:
+            print(f"[time] speech-to-text ({source}) took {time.time() - t0:.2f}s")
+        return text
+
+    def wait_for_wake_word(self):
+        self.face.set(state="idle", subtitle="")
+        if self.wake_mode == "enter":
+            input(f"\n[Press Enter and talk to {config.ROBOT_NAME}] ")
+            return True
+        if not hasattr(self, "detector"):
+            from .wakeword import WakeWordDetector
+            self.detector = WakeWordDetector(self.vosk_model, self.vosk_model_hi)
+        detector = self.detector
+        print(f'\n[Say "Hey {config.ROBOT_NAME}"]')
+        self.mic.clear()
+        detector.reset()
+
+        # Power saver: the speech recognizers only run when there is a sound
+        # louder than the room's background noise. In a quiet room the CPU
+        # rests (= cooler Pi). We keep the last 0.5 s of audio so the start
+        # of "Saras" is never cut off.
+        recent = deque(maxlen=16)
+        loud_flags = deque(maxlen=5)
+        active_until = 0.0
+        last_fresh = time.time()
+        while self.face.running:
+            try:
+                chunk = self.mic.read(timeout=0.5)
+            except Exception:
+                continue
+            if self.timers.due:
+                self.announce_timers()
+                detector.reset()
+                continue
+            now = time.time()
+            loud_flags.append(self.mic.loudness(chunk) > max(self.mic.noise_level * 1.8, 250))
+            # Speech = sound lasting ~0.1 s or more (3 of the last 5 chunks).
+            # Short clicks/taps don't wake the recognizers.
+            if sum(loud_flags) >= 3:
+                if now > active_until:  # sound just started: send the buffered audio first
+                    for old in recent:
+                        detector.process(old)
+                active_until = now + 1.5
+            if now <= active_until:
+                if detector.process(chunk):
+                    return True
+                if now - last_fresh > 10:  # nonstop noise (busy classroom): start fresh every 10 s
+                    detector.end_of_sound()
+                    last_fresh = now
+            else:
+                if active_until:  # sound just ended
+                    detector.end_of_sound()
+                    active_until = 0.0
+                last_fresh = now
+                self.mic.track_noise(chunk)
+            recent.append(chunk)
+        return False
+
+    def after_speaking(self):
+        """Stop the mic from hearing SARAS's own voice still echoing."""
+        time.sleep(0.25)
+        self.mic.clear()
+
+    # --------------------------------------------------------------- main loops
+    def run(self):
+        try:
+            if self.text_mode:
+                self.run_text()
+                return
+            while self.face.running:
+                try:
+                    self.run_voice()
+                except (KeyboardInterrupt, EOFError):
+                    raise
+                except Exception:
+                    # Anything unexpected: log it, wait, and start listening again
+                    traceback.print_exc()
+                    print("[saras] Recovering in 3 seconds...")
+                    time.sleep(3)
+                    self.mic.ensure_running()
+        except (KeyboardInterrupt, EOFError):
+            pass
+        finally:
+            self.face.running = False
+
+    def run_text(self):
+        """Type instead of talking (great for testing without a microphone)."""
+        self.say(f"Hello! I am {config.ROBOT_NAME}. Type something to talk to me.")
+        while self.face.running:
+            self.announce_timers()
+            text = input("\nYou: ").strip()
+            if text.lower() in ("quit", "exit", "bye"):
+                self.say("Bye bye!")
+                break
+            if text:
+                self.face.set(state="thinking", subtitle=text)
+                self.safe_respond(text)
+
+    def run_voice(self):
+        from .audio import beep
+        if not getattr(self, "greeted", False):
+            self.greeted = True
+            self.mic.muted = True
+            self.say(f"Hello! I am {config.ROBOT_NAME}. Say hey {config.ROBOT_NAME} to talk to me!")
+            self.mic.muted = False
+            self.after_speaking()
+
+        while self.face.running:
+            health.guard.cool_down()  # if the Pi is too hot, rest a bit first
+            if not self.wait_for_wake_word():
+                break
+            self.music.duck()
+            self.brain.camera_note = ""
+            threading.Thread(target=self.look_around, daemon=True).start()
+            self.mic.muted = True
+            beep()
+            self.mic.muted = False
+            self.mic.clear()
+
+            # Keep chatting until the user goes quiet for FOLLOW_UP_SECONDS
+            timeout = 6.0
+            while self.face.running:
+                text = self.listen(start_timeout=timeout)
+                if not text:
+                    break
+                print(f"You: {text}")
+                self.face.set(subtitle=text)
+                self.mic.muted = True
+                self.safe_respond(text)
+                self.mic.muted = False
+                self.after_speaking()
+                timeout = config.FOLLOW_UP_SECONDS
+            self.music.unduck()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=f"Run {config.ROBOT_NAME} the robot")
+    parser.add_argument("--text", action="store_true", help="type instead of using the microphone")
+    parser.add_argument("--enter", action="store_true", help="press Enter instead of saying the wake word")
+    parser.add_argument("--no-face", action="store_true", help="don't open the face window")
+    args = parser.parse_args()
+
+    face = FaceState()
+    health.start()
+    show_face = config.FACE_ENABLED and not args.no_face and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    saras = Saras(face, text_mode=args.text, wake_mode="enter" if args.enter else config.WAKE_MODE)
+
+    if not show_face:
+        saras.run()
+        return
+
+    # The face window must run on the main thread; the robot runs beside it.
+    worker = threading.Thread(target=saras.run, daemon=True)
+    worker.start()
+    try:
+        from .face import run_face
+        run_face(face)
+    except Exception as e:
+        print(f"[face] Could not open face window: {e}")
+        worker.join()
+    os._exit(0)  # stop everything (mic, threads) when the face window closes
+
+
+if __name__ == "__main__":
+    sys.exit(main())

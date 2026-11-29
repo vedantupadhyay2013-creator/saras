@@ -18,22 +18,31 @@ fi
 echo ">> Installing system packages..."
 sudo apt update
 sudo apt install -y python3-venv python3-dev alsa-utils mpv curl unzip \
-                    fonts-noto-core libsdl2-2.0-0 libsdl2-ttf-2.0-0
+                    fonts-noto-core libsdl2-2.0-0 libsdl2-ttf-2.0-0 \
+                    python3-gpiozero python3-lgpio
 
 echo ">> Creating Python virtual environment..."
-python3 -m venv .venv
+# --system-site-packages lets SARAS use the Pi's own GPIO libraries (motors)
+python3 -m venv --system-site-packages .venv
 .venv/bin/pip install --upgrade pip
 .venv/bin/pip install -r requirements.txt
 
 echo ">> Downloading offline models..."
 ./scripts/download_models.sh
 
-if ! command -v librespot >/dev/null 2>&1; then
-  echo ">> Installing raspotify (makes the Pi a Spotify speaker)..."
+if [ ! -f /etc/raspotify/conf ]; then
+  echo ">> Installing raspotify (makes the Pi a Spotify speaker called SARAS)..."
   curl -sL https://dtcooper.github.io/raspotify/install.sh | sh
+fi
+if [ -f /etc/raspotify/conf ]; then
   # Name the Pi "SARAS" in the Spotify app's device list
   sudo sed -i 's/^#\?LIBRESPOT_NAME=.*/LIBRESPOT_NAME="SARAS"/' /etc/raspotify/conf
+  sudo systemctl enable raspotify
   sudo systemctl restart raspotify
+  systemctl is-active --quiet raspotify && echo ">> Spotify speaker 'SARAS' is running" \
+    || echo "!! raspotify did not start - check: journalctl -u raspotify -n 30"
+else
+  echo "!! raspotify install failed - Spotify won't work (local MP3s still will)"
 fi
 
 [ -f .env ] || { cp .env.example .env; echo ">> Created .env - put your API keys in it!"; }

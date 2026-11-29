@@ -49,6 +49,9 @@ VOSK_MODEL_HI_DIR = ROOT / "models" / _get("VOSK_MODEL_HI", "vosk-model-small-hi
 # The Hindi model does most of the work. Turn the English helper off if the
 # Pi's CPU can't keep up (you'll see "CPU busy" messages with DEBUG=true).
 WAKE_ENGLISH = _bool("WAKE_ENGLISH", "true")
+# The Hindi listener picks from a small word list (much better at hearing
+# "सरस", fewer false wake-ups, ~6x less CPU). Set false to go back to free listening.
+WAKE_HINDI_GRAMMAR = _bool("WAKE_HINDI_GRAMMAR", "true")
 # After SARAS replies, it keeps listening this many seconds for a follow-up
 # question, so you don't need to say "Hey SARAS" again.
 FOLLOW_UP_SECONDS = float(_get("FOLLOW_UP_SECONDS", "5"))
@@ -62,6 +65,14 @@ SAMPLE_RATE = 16000  # microphone sample rate (speech models like 16 kHz)
 # Seconds of silence that mean "the user stopped talking"
 SILENCE_SECONDS = float(_get("SILENCE_SECONDS", "0.9"))
 MAX_RECORD_SECONDS = float(_get("MAX_RECORD_SECONDS", "12"))
+# Interrupt SARAS: start talking while SARAS speaks and it stops to listen.
+BARGE_IN = _bool("BARGE_IN", "true")
+# How much louder than SARAS's own echo your voice must be. Higher = harder to
+# interrupt (use 3-4 if SARAS stops by itself; 2 if it's hard to interrupt).
+BARGE_IN_SENSITIVITY = float(_get("BARGE_IN_SENSITIVITY", "2.5"))
+# Echo cancellation (removes SARAS's own voice from the mic). Experimental:
+# run ./scripts/enable_echo_cancel.sh, then set ECHO_CANCEL=true to try it.
+ECHO_CANCEL = _get("ECHO_CANCEL", "false").lower()
 
 # ---------- Voice (Piper text-to-speech) ----------
 PIPER_VOICE_EN = ROOT / "models" / (_get("PIPER_VOICE_EN", "en_US-ryan-medium") + ".onnx")
@@ -85,6 +96,24 @@ CAMERA_INDEX = int(_get("CAMERA_INDEX", "0"))  # 0 = first webcam (/dev/video0)
 FACE_DETECT_MODEL = ROOT / "models" / "face_detection_yunet_2023mar.onnx"
 FACE_RECOGNIZE_MODEL = ROOT / "models" / "face_recognition_sface_2021dec.onnx"
 FACES_FILE = ROOT / "data" / "faces.json"  # known faces (stays on the Pi only)
+
+# ---------- Motors (4 wheels on one L298N, 2 per side) ----------
+# Same wiring as motor_test_v2.py. Pins are BCM numbers: enable(PWM),in_a,in_b
+def _pins(name, default):
+    return tuple(int(p) for p in _get(name, default).split(","))
+
+
+MOTOR_ENABLED = _bool("MOTOR_ENABLED", "true")
+MOTOR_LEFT_PINS = _pins("MOTOR_LEFT_PINS", "12,23,24")    # ENA, IN1, IN2
+MOTOR_RIGHT_PINS = _pins("MOTOR_RIGHT_PINS", "13,5,6")    # ENB, IN3, IN4
+MOTOR_SPEED = float(_get("MOTOR_SPEED", "0.7"))           # 0-1, forward/backward
+MOTOR_TURN_SPEED = float(_get("MOTOR_TURN_SPEED", "0.7"))  # 0-1, left/right spins
+MOTOR_SECONDS = float(_get("MOTOR_SECONDS", "2"))         # each move stops by itself after this
+MOTOR_TURN_SECONDS = float(_get("MOTOR_TURN_SECONDS", "0.8"))
+MOTOR_MIN_DUTY = float(_get("MOTOR_MIN_DUTY", "0"))       # speed where the motors start turning
+MOTOR_PWM_FREQ = int(_get("MOTOR_PWM_FREQ", "1000"))
+MOTOR_INVERT_LEFT = _bool("MOTOR_INVERT_LEFT", "false")   # set true if that side runs backwards
+MOTOR_INVERT_RIGHT = _bool("MOTOR_INVERT_RIGHT", "false")
 
 # ---------- Skills ----------
 HOME_CITY = _get("HOME_CITY", "New Delhi")  # used when you ask "what's the weather?"

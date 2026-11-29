@@ -177,154 +177,18 @@ def change_speaker_volume(step):
 # -----------------------------------------------------------
 
 
-# ==========================================================
-
-
-# ==========================================================
-# SARAS MOTOR CONTROL
-# Physical pin 22 = BCM GPIO25 (PWM)
-# Physical pin 16 = BCM GPIO23 (DIR)
-# ==========================================================
-
-import atexit
-
-
-import atexit
-import threading
-
-_motor_pwm_a = None
-_motor_pwm_b = None
-_motor_in1 = None
-_motor_in2 = None
-_motor_in3 = None
-_motor_in4 = None
-_motor_timer = None
-_motor_lock = threading.RLock()
-
-
-def _init_motors():
-    global _motor_pwm_a, _motor_pwm_b
-    global _motor_in1, _motor_in2, _motor_in3, _motor_in4
-
-    from gpiozero import PWMOutputDevice, DigitalOutputDevice
-
-    if _motor_pwm_a is not None:
-        return
-
-    _motor_pwm_a = PWMOutputDevice(25, frequency=1000, initial_value=0)
-    _motor_in1 = DigitalOutputDevice(23, initial_value=False)
-    _motor_in2 = DigitalOutputDevice(24, initial_value=False)
-
-    _motor_pwm_b = PWMOutputDevice(12, frequency=1000, initial_value=0)
-    _motor_in3 = DigitalOutputDevice(16, initial_value=False)
-    _motor_in4 = DigitalOutputDevice(5, initial_value=False)
+# ----------------------------------------------------------- motors
+# The motor code lives in motors.py. These names are kept so older code works.
+def motor_command(command, duration=None):
+    from . import motors
+    return motors.move(command, duration)
 
 
 def motor_stop():
-    global _motor_timer
-
-    with _motor_lock:
-        if _motor_timer is not None:
-            _motor_timer.cancel()
-            _motor_timer = None
-
-        for pwm in (_motor_pwm_a, _motor_pwm_b):
-            if pwm is not None:
-                pwm.value = 0
-
-        for pin in (_motor_in1, _motor_in2, _motor_in3, _motor_in4):
-            if pin is not None:
-                pin.off()
-
-    print("[SARAS MOTOR] BOTH MOTORS STOPPED")
-    return True
-
-
-def motor_command(command, duration=2):
-    global _motor_timer
-
-    try:
-        with _motor_lock:
-            _init_motors()
-
-            if _motor_timer is not None:
-                _motor_timer.cancel()
-                _motor_timer = None
-
-            if command == "stop":
-                motor_stop()
-                return True
-
-            if command == "forward":
-                _motor_in1.on()
-                _motor_in2.off()
-                _motor_in3.on()
-                _motor_in4.off()
-
-            elif command == "backward":
-                _motor_in1.off()
-                _motor_in2.on()
-                _motor_in3.off()
-                _motor_in4.on()
-
-            else:
-                print("[SARAS MOTOR] Unknown command:", command)
-                return False
-
-            # Conservative initial speed: 30%
-            _motor_pwm_a.value = 0.30
-            _motor_pwm_b.value = 0.30
-
-            print("[SARAS MOTOR]", command.upper(), "- BOTH MOTORS")
-
-            def auto_stop():
-                global _motor_timer
-                with _motor_lock:
-                    for pwm in (_motor_pwm_a, _motor_pwm_b):
-                        if pwm is not None:
-                            pwm.value = 0
-                    _motor_timer = None
-                    print("[SARAS MOTOR] AUTOMATIC STOP")
-
-            _motor_timer = threading.Timer(duration, auto_stop)
-            _motor_timer.daemon = True
-            _motor_timer.start()
-
-        return True
-
-    except Exception as error:
-        print("[SARAS MOTOR ERROR]", error)
-        try:
-            motor_stop()
-        except Exception:
-            pass
-        return False
+    from . import motors
+    return motors.stop()
 
 
 def motor_cleanup():
-    global _motor_pwm_a, _motor_pwm_b
-    global _motor_in1, _motor_in2, _motor_in3, _motor_in4
-
-    try:
-        motor_stop()
-
-        for device in (
-            _motor_pwm_a, _motor_pwm_b,
-            _motor_in1, _motor_in2, _motor_in3, _motor_in4
-        ):
-            if device is not None:
-                device.close()
-
-        _motor_pwm_a = None
-        _motor_pwm_b = None
-        _motor_in1 = None
-        _motor_in2 = None
-        _motor_in3 = None
-        _motor_in4 = None
-
-    except Exception as error:
-        print("[SARAS MOTOR CLEANUP]", error)
-
-
-atexit.register(motor_cleanup)
-
+    from . import motors
+    motors.cleanup()

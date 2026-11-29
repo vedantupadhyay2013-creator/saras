@@ -1,32 +1,35 @@
 """
 SARAS's animated face (shown on a screen connected to the Pi).
 
-Big robot eyes that blink, look around and change with SARAS's mood.
-A mouth moves while SARAS talks, and subtitles show what was said.
+A friendly robot face: glowing cyan LED eyes inside a dark visor, and an LED
+mouth that turns into an equalizer while SARAS talks. The eyes blink, look
+around and change shape with SARAS's mood.
+Only a short status hint is shown at the bottom (no transcript).
 
 Press F to toggle fullscreen, Esc or Q to quit.
 """
 import math
 import random
-import shutil
-import subprocess
 import threading
 import time
 
 from . import config, health
 
-BG = (8, 10, 20)
-EYE = (0, 220, 255)
-DIM = (0, 90, 110)
-TEXT = (230, 240, 255)
-PINK = (255, 80, 140)
+BG = (6, 10, 20)            # near-black navy
+VISOR = (18, 30, 48)        # visor panel
+VISOR_EDGE = (30, 70, 95)
+EYE = (0, 225, 255)         # glowing cyan
+EYE_SAD = (40, 140, 220)    # cooler, dimmer blue when sad
+DIM = (0, 95, 120)
+HEART = (255, 70, 70)
+HINT = (70, 120, 150)
 
 STATE_LABELS = {
     "idle": f'Say "Hey {config.ROBOT_NAME}"',
     "listening": "Listening...",
-    "thinking": "Thinking...",
+    "thinking": "",
     "speaking": "",
-    "sleeping": "Zzz...",
+    "sleeping": "",
 }
 
 
@@ -37,7 +40,7 @@ class FaceState:
         self.lock = threading.Lock()
         self.state = "idle"     # idle / listening / thinking / speaking / sleeping
         self.mood = "happy"     # happy / sad / excited / love / surprised / thinking / sleepy / neutral
-        self.subtitle = ""
+        self.subtitle = ""      # still stored (other code sets it) but no longer drawn
         self.running = True
 
     def set(self, state=None, mood=None, subtitle=None):
@@ -50,28 +53,28 @@ class FaceState:
                 self.subtitle = subtitle
 
 
-def _font_file(family):
-    """Find a font file that can draw Hindi (Devanagari) letters."""
-    if not shutil.which("fc-match"):
-        return None
-    try:
-        out = subprocess.run(["fc-match", "-f", "%{file}", family], capture_output=True, text=True, timeout=3)
-        return out.stdout.strip() or None
-    except Exception:
-        return None
+def _make_glow(pygame, size, color):
+    """A soft halo (made once) that goes behind each eye."""
+    w, h = size
+    pad = 26
+    surf = pygame.Surface((w + pad * 2, h + pad * 2), pygame.SRCALPHA)
+    for i in range(12, 0, -1):
+        grow = i * 2
+        rect = pygame.Rect(pad - grow, pad - grow, w + grow * 2, h + grow * 2)
+        pygame.draw.rect(surf, (*color, 5), rect, border_radius=min(w, h) // 3 + grow)
+    return surf, pad
 
 
 def run_face(face):
     import pygame
 
     # Start only the parts we need. A full pygame.init() also starts an audio
-    # mixer that keeps burning CPU in the background (SARAS plays sound with aplay).
+    # mixer that keeps burning CPU in the background.
     pygame.display.init()
     pygame.font.init()
     pygame.display.set_caption(config.ROBOT_NAME)
-    # We always draw on a small 800x480 canvas; SCALED lets the graphics chip
-    # stretch it to fill any screen. Drawing full HD pixels with the CPU
-    # would make the Pi hot.
+    # Draw on a small 800x480 canvas; SCALED lets the graphics chip stretch it
+    # to fill any screen (drawing full HD with the CPU would heat the Pi).
     flags = pygame.SCALED | (pygame.FULLSCREEN if config.FACE_FULLSCREEN else pygame.RESIZABLE)
     try:
         screen = pygame.display.set_mode((800, 480), flags, vsync=0)
@@ -80,27 +83,20 @@ def run_face(face):
     pygame.mouse.set_visible(not config.FACE_FULLSCREEN)
     clock = pygame.time.Clock()
 
-    font_path = _font_file("Noto Sans Devanagari:style=Regular")
-    fonts = {}
+    hint_font = pygame.font.Font(None, 30)
+    zzz_font = pygame.font.Font(None, 56)
+    hint_cache = [None, None]
 
-    def font(size, hindi):
-        key = (size, hindi)
-        if key not in fonts:
-            f = pygame.font.Font(font_path if hindi and font_path else None, size)
-            if hindi and hasattr(f, "set_script"):
-                try:
-                    f.set_script("Deva")  # correct joining of Hindi letters (pygame-ce)
-                except Exception:
-                    pass
-            fonts[key] = f
-        return fonts[key]
+    w, h = screen.get_size()
+    eye_w, eye_h = int(w * 0.15), int(h * 0.30)
+    glow, glow_pad = _make_glow(pygame, (eye_w, eye_h), EYE)
 
-    text_cache = [None, []]
     look = [0.0, 0.0]
     look_target = [0.0, 0.0]
     next_look = time.time() + 2
     next_blink = time.time() + 3
     blink_start = 0
+    bars = [0.3] * 7  # equalizer mouth
 
     while face.running:
         for event in pygame.event.get():
@@ -110,15 +106,20 @@ def run_face(face):
                 pygame.display.toggle_fullscreen()
 
         with face.lock:
-            state, mood, subtitle = face.state, face.mood, face.subtitle
+            state, mood = face.state, face.mood
 
         now = time.time()
         w, h = screen.get_size()
         screen.fill(BG)
 
+        # --- visor panel ---
+        visor = pygame.Rect(int(w * 0.10), int(h * 0.12), int(w * 0.80), int(h * 0.72))
+        pygame.draw.rect(screen, VISOR, visor, border_radius=60)
+        pygame.draw.rect(screen, VISOR_EDGE, visor, width=3, border_radius=60)
+
         # --- where the eyes look ---
         if state == "thinking" or mood == "thinking":
-            look_target = [0.5, -0.7]
+            look_target = [0.6, -0.8]
         elif state == "listening":
             look_target = [0.0, 0.0]
         elif now > next_look:
@@ -130,62 +131,98 @@ def run_face(face):
         # --- blinking ---
         if now > next_blink:
             blink_start, next_blink = now, now + random.uniform(2.5, 6)
-        blink_t = (now - blink_start) / 0.15
+        blink_t = (now - blink_start) / 0.12
         openness = abs(1 - blink_t) if blink_t <= 2 else 1.0  # 1 -> 0 -> 1 = one blink
-        if state == "sleeping" or mood == "sleepy":
-            openness = min(openness, 0.15 if state == "sleeping" else 0.4)
 
-        eye_w, eye_h = int(w * 0.18), int(h * 0.38)
+        ew, eh_full = eye_w, eye_h
         if mood == "surprised":
-            eye_w, eye_h = int(eye_w * 1.15), int(eye_h * 1.15)
-        if state == "listening":  # gentle "breathing" glow while listening
-            eye_h = int(eye_h * (1 + 0.05 * math.sin(now * 6)))
-        cy = int(h * 0.40 + look[1] * h * 0.05)
+            ew, eh_full = int(ew * 1.15), int(eh_full * 1.15)
+        if state == "listening":  # eyes gently "breathe" while listening
+            eh_full = int(eh_full * (1 + 0.05 * math.sin(now * 6)))
+        eye_color = EYE_SAD if mood == "sad" else EYE
+        cy = int(h * 0.40 + look[1] * h * 0.04)
+        gap = w * 0.18
+
+        # --- eyes ---
         for side in (-1, 1):
-            cx = int(w / 2 + side * w * 0.2 + look[0] * w * 0.04)
+            cx = int(w / 2 + side * gap + look[0] * w * 0.03)
+
             if mood == "love":
-                _heart(screen, cx, cy, eye_w * 0.55, PINK)
+                _heart(screen, cx, cy, ew * 0.6, HEART)
                 continue
-            eh = max(6, int(eye_h * openness))
-            rect = pygame.Rect(cx - eye_w // 2, cy - eh // 2, eye_w, eh)
-            pygame.draw.rect(screen, EYE, rect, border_radius=min(eye_w, eh) // 3)
-            if mood in ("happy", "excited") and openness > 0.5:
-                # happy eyes: cut the bottom with a curve ^ ^
-                pygame.draw.ellipse(screen, BG, (rect.x - 10, rect.bottom - eh * 0.35, eye_w + 20, eh * 0.8))
+
+            if state == "sleeping":
+                pygame.draw.line(screen, DIM, (cx - ew // 2, cy + 10), (cx + ew // 2, cy + 10), 8)
+                continue
+
+            if mood == "excited":
+                # happy chevrons  ^ ^
+                pts = [(cx - ew // 2, cy + ew // 4), (cx, cy - ew // 4), (cx + ew // 2, cy + ew // 4)]
+                pygame.draw.lines(screen, eye_color, False, pts, 14)
+                continue
+
+            eh = max(8, int(eh_full * openness))
+            rect = pygame.Rect(cx - ew // 2, cy - eh // 2, ew, eh)
+            if openness > 0.6 and mood not in ("sad", "sleepy", "surprised"):
+                screen.blit(glow, (rect.x - glow_pad, cy - eye_h // 2 - glow_pad))
+            pygame.draw.rect(screen, eye_color, rect, border_radius=min(ew, eh) // 3)
+
+            if mood == "happy" and state == "idle" and openness > 0.6:
+                # friendly squint: lower edge curved up
+                pygame.draw.ellipse(screen, VISOR, (rect.x - 12, rect.bottom - eh * 0.28, ew + 24, eh * 0.7))
+            elif mood == "sleepy":
+                pygame.draw.rect(screen, VISOR, (rect.x - 6, rect.y - 6, ew + 12, int(eh * 0.55) + 6))
             elif mood == "sad":
-                # sad eyes: slanted eyelids
-                low = rect.top + eh * 0.45
-                high = rect.top - 5
-                # sad = eyelid lower on the OUTSIDE edge of each eye (the other way round looks angry)
-                pts = [(rect.left - 5, low if side == -1 else high), (rect.right + 5, high if side == -1 else low),
-                       (rect.right + 5, rect.top - 30), (rect.left - 5, rect.top - 30)]
-                pygame.draw.polygon(screen, BG, pts)
+                # eyelid lower on the outside edge
+                low, high = rect.top + eh * 0.45, rect.top - 6
+                pts = [(rect.left - 6, low if side == -1 else high), (rect.right + 6, high if side == -1 else low),
+                       (rect.right + 6, rect.top - 40), (rect.left - 6, rect.top - 40)]
+                pygame.draw.polygon(screen, VISOR, pts)
 
         # --- mouth ---
-        mouth_y = int(h * 0.72)
-        mw = int(w * 0.16)
+        mx, my = w // 2, int(h * 0.70)
+        mw = int(w * 0.18)
         if state == "speaking":
-            open_h = int(8 + 22 * abs(math.sin(now * 14)) * random.uniform(0.6, 1))
-            pygame.draw.rect(screen, EYE, (w // 2 - mw // 2, mouth_y - open_h // 2, mw, open_h), border_radius=10)
+            # LED equalizer
+            n = len(bars)
+            bw = int(mw * 1.3) // n
+            for i in range(n):
+                target = random.uniform(0.2, 1.0) * (1 - abs(i - n // 2) / n)
+                bars[i] += (target - bars[i]) * 0.5
+                bh = int(10 + 60 * bars[i])
+                x = mx - (bw * n) // 2 + i * bw
+                pygame.draw.rect(screen, EYE, (x + 3, my - bh // 2, bw - 6, bh), border_radius=4)
+        elif state == "thinking" or mood == "thinking":
+            for i in range(3):  # loading dots
+                on = int(now * 3) % 3 == i
+                pygame.draw.circle(screen, EYE if on else DIM, (mx - 30 + i * 30, my), 8)
+        elif mood == "excited" or mood == "love":
+            pygame.draw.arc(screen, EYE, (mx - mw // 2, my - 40, mw, 60), math.pi, 2 * math.pi, 8)
         elif mood == "sad":
-            pygame.draw.arc(screen, DIM, (w // 2 - mw // 2, mouth_y, mw, 40), 0, math.pi, 5)
+            pygame.draw.arc(screen, EYE_SAD, (mx - mw // 3, my, int(mw * 0.66), 36), 0, math.pi, 6)
         elif mood == "surprised":
-            pygame.draw.circle(screen, DIM, (w // 2, mouth_y), 16, 5)
-        elif state == "thinking":
-            for i in range(3):  # "..." dots
-                on = int(now * 3) % 3 >= i
-                pygame.draw.circle(screen, EYE if on else DIM, (w // 2 - 30 + i * 30, mouth_y), 8)
+            pygame.draw.circle(screen, EYE, (mx, my), 18, 6)
+        elif state == "sleeping":
+            pygame.draw.line(screen, DIM, (mx - 16, my), (mx + 16, my), 6)
+        elif mood == "neutral" or state == "listening":
+            pygame.draw.line(screen, DIM, (mx - mw // 3, my), (mx + mw // 3, my), 6)
         else:
-            pygame.draw.arc(screen, DIM, (w // 2 - mw // 2, mouth_y - 30, mw, 40), math.pi, 2 * math.pi, 5)
+            pygame.draw.arc(screen, DIM, (mx - mw // 3, my - 28, int(mw * 0.66), 40), math.pi, 2 * math.pi, 6)
 
-        # --- subtitle / status text ---
-        text = subtitle or STATE_LABELS.get(state, "")
+        # --- floating Zzz while asleep ---
+        if state == "sleeping":
+            for i in range(3):
+                t = (now * 0.6 + i / 3) % 1
+                img = zzz_font.render("z", True, DIM)
+                screen.blit(img, (int(w * 0.68 + t * 60), int(h * 0.28 - t * 80)))
+
+        # --- small status hint (no transcript) ---
+        text = STATE_LABELS.get(state, "")
         if text:
-            if text_cache[0] != text:  # only build the text image when it changes
-                hindi = any(0x0900 <= ord(ch) <= 0x097F for ch in text)
-                text_cache[:] = [text, _render_wrapped(text, font(max(20, h // 18), hindi), w)]
-            for img, y in text_cache[1]:
-                screen.blit(img, ((w - img.get_width()) // 2, int(h * 0.84) + y))
+            if hint_cache[0] != text:
+                hint_cache[:] = [text, hint_font.render(text, True, HINT)]
+            img = hint_cache[1]
+            screen.blit(img, ((w - img.get_width()) // 2, int(h * 0.90)))
 
         pygame.display.flip()
         # Frames per second: smooth while talking, calm when idle, and much
@@ -211,17 +248,3 @@ def _heart(screen, cx, cy, size, color):
         y = 13 * math.cos(t) - 5 * math.cos(2 * t) - 2 * math.cos(3 * t) - math.cos(4 * t)
         pts.append((cx + x * size / 16, cy - y * size / 16))
     pygame.draw.polygon(screen, color, pts)
-
-
-def _render_wrapped(text, font, width):
-    """Turn text into at most 2 lines of images that fit the screen width."""
-    words, lines, line = text.split(), [], ""
-    for word in words:
-        test = f"{line} {word}".strip()
-        if font.size(test)[0] > width * 0.9 and line:
-            lines.append(line)
-            line = word
-        else:
-            line = test
-    lines.append(line)
-    return [(font.render(ln, True, TEXT), i * font.get_linesize()) for i, ln in enumerate(lines[-2:])]

@@ -13,6 +13,9 @@ How one conversation works:
 """
 import argparse
 import os
+import signal
+import queue
+import re
 import sys
 import threading
 import time
@@ -39,6 +42,9 @@ CONFIRM = {
     "volume_down": ("A bit softer.", "आवाज़ कम कर दी।"),
 }
 MOODS = {"happy", "sad", "excited", "love", "surprised", "thinking", "sleepy", "neutral"}
+# "Stop talking" words: SARAS just goes quiet
+QUIET_RE = re.compile(r"^(ok(ay)? )?(stop|wait|enough|quiet|be quiet|shut up|stop talking|hold on|ruko|bas|chup|"
+                      r"रुको|बस|चुप|चुप हो जाओ|बस करो|रुक जाओ|ठीक है बस)( (it|please|saras|सरस))?[.!।]*$", re.I)
 
 
 def make_clients():
@@ -81,10 +87,17 @@ class Saras:
             self.mic = Microphone()
 
         self.timers = skills.Timers()
+        from . import motors
+        motors.init()  # set the wheel pins to "off" right away (no twitching)
         self.camera = self.faces = None
         self.photo = None          # latest webcam photo
         self.photo_time = 0.0
         self.last_seen = {}        # name -> last time SARAS greeted them
+        self.interrupted = threading.Event()  # user talked over SARAS
+        self.interrupt_audio = None           # the first words they said
+        from .audio import EchoModel
+        self.room = EchoModel()               # learned: speaker delay + how much of it the mic hears
+        self._watch_stop = None
         if config.CAMERA_ENABLED:
             try:
                 from .camera import Camera, FaceBook
@@ -97,11 +110,73 @@ class Saras:
     def say(self, text):
         print(f"{config.ROBOT_NAME}: {text}")
         self.face.set(subtitle=text)
-        self.speaker.speak(text)
+        self.begin_talking()
+        self.speaker.say(text)
+        self.speaker.end_reply()
+        self.finish_talking()
+
+    # ------------------------------------------------------- interrupting SARAS
+    def can_be_interrupted(self):
+        return bool(config.BARGE_IN and self.mic and not self.mic.muted)
+
+    def begin_talking(self):
+        """Start watching the mic, so the user can talk over SARAS."""
+        if self.interrupted.is_set() or not self.can_be_interrupted() or self._watch_stop:
+            return
+        self._watch_stop = threading.Event()
+        threading.Thread(target=self._watch_for_interrupt, args=(self._watch_stop,), daemon=True).start()
+
+    def finish_talking(self):
+        """Wait until SARAS stops talking (or is interrupted). Returns True if interrupted."""
+        while not self.speaker.wait(0.05):
+            if self.interrupted.is_set():
+                self.speaker.stop()
+                self.speaker.wait(2)
+                break
+        if self._watch_stop:
+            self._watch_stop.set()
+            self._watch_stop = None
+        return self.interrupted.is_set()
+
+    def _watch_for_interrupt(self, stop):
+        """Runs while SARAS talks: if the user talks clearly louder than
+        SARAS's own echo, SARAS stops and listens."""
+        from .audio import BargeInDetector
+        detector = None
+        self.mic.clear()
+        while not stop.is_set():
+            try:
+                chunk = self.mic.read(timeout=0.1)
+            except queue.Empty:
+                continue
+            if not self.speaker.talking:  # silence between replies: learn the room's background noise
+                detector = None
+                self.mic.track_noise(chunk)
+                continue
+            if detector is None:
+                detector = BargeInDetector(self.mic.noise_level, self.speaker, self.room)
+            if detector.feed(chunk, self.mic.loudness(chunk)):
+                print("[barge-in] You started talking - SARAS stops and listens")
+                self.interrupt_audio = list(detector.recent)
+                self.interrupted.set()
+                self.speaker.stop()
+                self.face.set(state="listening", subtitle="")
+                return
 
     def respond(self, user_text):
         """Answer one thing the user said."""
         hindi = is_hindi(user_text)
+        self.interrupted.clear()
+        self.interrupt_audio = None
+
+        # 0) "Stop / chup / bas" = just be quiet (or stop the music if it was playing)
+        if QUIET_RE.match(user_text.strip()):
+            if self.music._ducked:
+                self.music.stop()
+                self.music._ducked = False
+            self.face.set(mood="happy")
+            self.say("ठीक है।" if hindi else "Okay.")
+            return
 
         # 1) Instant skills (camera, timers, voice volume) - no AI round-trip
         skill = match_skill(user_text)
@@ -168,16 +243,22 @@ class Saras:
                 self.speaker.say(sentence)
 
         got_anything = False
+        self.begin_talking()
         for piece in pieces:
             got_anything = True
+            if self.interrupted.is_set():
+                break  # user talked over SARAS: stop reading the answer
             handle(*parser.feed(piece))
-        handle(*parser.finish())
+        if not self.interrupted.is_set():
+            handle(*parser.finish())
         if not got_anything:
+            self.finish_talking()
             return None
         if spoken:
             print(f"{config.ROBOT_NAME}: {' '.join(spoken)}")
         self.speaker.end_reply()
-        self.speaker.wait()
+        if self.finish_talking():
+            return []  # interrupted: skip music/weather/etc. the answer asked for
         return later
 
     # ------------------------------------------------------------------- skills
@@ -213,30 +294,20 @@ class Saras:
         """Execute an instant SARAS skill."""
 
         if skill == "motor":
-            success = skills.motor_command(value, duration=2)
-
-            if not success:
-                self.say(
-                    "मोटर में समस्या है।"
-                    if hindi else "Motor control error."
-                )
+            if not skills.motor_command(value):
+                from .motors import last_error
+                print(f"[motor] Could not move: {last_error()}")
+                self.face.set(mood="sad")
+                self.say("मेरे पहिये काम नहीं कर रहे।" if hindi else "Sorry, my wheels aren't working.")
                 return
-
             messages = {
-                "forward": (
-                    "आगे बढ़ रहा हूँ!",
-                    "Moving forward!"
-                ),
-                "backward": (
-                    "पीछे जा रहा हूँ!",
-                    "Moving backward!"
-                ),
-                "stop": (
-                    "मोटर रोक दी!",
-                    "Motor stopped!"
-                )
+                "forward": ("आगे चल रहा हूँ!", "Moving forward!"),
+                "backward": ("पीछे जा रहा हूँ!", "Moving back!"),
+                "left": ("बाएँ मुड़ रहा हूँ!", "Turning left!"),
+                "right": ("दाएँ मुड़ रहा हूँ!", "Turning right!"),
+                "stop": ("रुक गया!", "Stopped!"),
             }
-
+            self.face.set(mood="excited" if value != "stop" else "happy")
             self.say(messages[value][0 if hindi else 1])
 
         elif skill == "timer":
@@ -376,7 +447,8 @@ class Saras:
     def listen(self, start_timeout):
         """Record the user and turn it into text. Returns '' if nothing heard."""
         self.face.set(state="listening", subtitle="")
-        pcm = self.mic.record_utterance(start_timeout=start_timeout)
+        initial, self.interrupt_audio = self.interrupt_audio, None
+        pcm = self.mic.record_utterance(start_timeout=start_timeout, initial=initial)
         if pcm is None:
             return ""
         self.face.set(state="thinking")
@@ -416,6 +488,10 @@ class Saras:
                 self.announce_timers()
                 detector.reset()
                 continue
+            # The recognizers run in the background and can finish a moment
+            # after the sound ended, so check every time (not only while loud).
+            if detector.heard():
+                return True
             now = time.time()
             loud_flags.append(self.mic.loudness(chunk) > max(self.mic.noise_level * 1.8, 250))
             # Speech = sound lasting ~0.1 s or more (3 of the last 5 chunks).
@@ -509,9 +585,14 @@ class Saras:
                     break
                 print(f"You: {text}")
                 self.face.set(subtitle=text)
-                self.mic.muted = True
+                self.mic.muted = not config.BARGE_IN  # with barge-in the mic stays on
                 self.safe_respond(text)
                 self.mic.muted = False
+                if self.interrupted.is_set():
+                    # The user is already talking: keep their words, listen right away
+                    self.interrupted.clear()
+                    timeout = 2.0
+                    continue
                 self.after_speaking()
                 timeout = config.FOLLOW_UP_SECONDS
             self.music.unduck()
@@ -523,6 +604,13 @@ def main():
     parser.add_argument("--enter", action="store_true", help="press Enter instead of saying the wake word")
     parser.add_argument("--no-face", action="store_true", help="don't open the face window")
     args = parser.parse_args()
+
+    # systemd stops SARAS with SIGTERM: stop the wheels first, then exit.
+    def _on_sigterm(*_):
+        from . import motors
+        motors.cleanup()
+        os._exit(0)
+    signal.signal(signal.SIGTERM, _on_sigterm)
 
     face = FaceState()
     health.start()
@@ -542,6 +630,8 @@ def main():
     except Exception as e:
         print(f"[face] Could not open face window: {e}")
         worker.join()
+    from . import motors
+    motors.cleanup()  # os._exit skips atexit, so stop the wheels here
     os._exit(0)  # stop everything (mic, threads) when the face window closes
 
 

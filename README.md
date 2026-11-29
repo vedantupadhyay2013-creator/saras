@@ -53,6 +53,47 @@ The wake word and the voice both run on the Pi itself, so they need no internet.
 - Optional: a screen for the face (HDMI or the official Pi touchscreen)
 - API keys (free):
   - **Groq**: https://console.groq.com/keys
+  - **Gemini** (backup): https://aistudio.google.com/apikey. **Strongly recommended:** the free Groq
+    plan allows about 1,000 questions a day per model, and Gemini takes over when Groq is busy.
+- **Spotify Premium** account (Spotify only lets apps control music on Premium)
+
+## 1. Try it on a laptop first (Linux)
+
+```bash
+cd Vedant
+uv venv .venv && uv pip install -p .venv/bin/python -r requirements.txt   # or: python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+./scripts/download_models.sh
+cp .env.example .env      # then open .env and paste your keys
+```
+
+Test it step by step:
+
+```bash
+.venv/bin/python -m saras.main --text           # type to SARAS (no microphone needed)
+.venv/bin/python -m saras.main --enter          # press Enter, then speak
+.venv/bin/python -m saras.main                  # full robot: say "Hey SARAS"
+```
+
+Add `DEBUG=true` to `.env` to see what the wake word hears and how long each step takes.
+
+## 2. Set up Spotify (one time)
+
+1. Go to https://developer.spotify.com/dashboard and **Create app**.
+2. Add this Redirect URI: `http://127.0.0.1:8888/callback`. Tick "Web API".
+3. Copy the **Client ID** and **Client Secret** into `.env`.
+4. On the laptop (it needs a web browser), run:
+   ```bash
+   .venv/bin/python -m saras.spotify_login
+   ```
+   This saves `data/.spotify_cache`. Copy that file to the Pi later.
+5. On the laptop, open the Spotify app so it shows up as a device, and set
+   `SPOTIFY_DEVICE_NAME=` (empty) in `.env` while testing.
+
+On the Pi, the setup script installs **raspotify**, which makes the Pi itself a Spotify speaker named
+**SARAS**. Keep `SPOTIFY_DEVICE_NAME=SARAS` there.
+
+No Spotify or no internet? Put MP3 files in the `music/` folder and SARAS plays those instead.
+
 ## 3. Move to the Raspberry Pi
 
 ```bash
@@ -122,6 +163,18 @@ Test the thermal guard without heating the Pi: `SARAS_FAKE_TEMP=72 .venv/bin/pyt
 | "Tell me a joke" / "What time is it?" (no internet) | Still works offline |
 
 After SARAS answers, keep talking for 5 seconds without saying "Hey SARAS" again.
+
+**Interrupting SARAS:** while SARAS is talking, just start talking (clearly, close to the mic). It stops
+within about half a second, keeps your words and answers the new question. Say "stop", "bas" or "चुप"
+to make it go quiet. During its first answer in a new room SARAS learns how loud its own echo is,
+so interrupting works from the second answer onwards.
+- Works best when the **speaker is a bit away from the mic and facing away from it**.
+- If SARAS stops by itself, set `BARGE_IN_SENSITIVITY=3.5` in `.env`. If it's hard to interrupt, use `2`.
+  To turn interrupting off: `BARGE_IN=false`.
+- **Experimental echo cancellation:** `./scripts/enable_echo_cancel.sh`, then `ECHO_CANCEL=true` in `.env`.
+  It removes most of SARAS's own voice from the mic, but in a laptop test it also quietened a voice talking
+  at the same time. Try it on the Pi with a real person. Undo with `./scripts/enable_echo_cancel.sh off`
+  and `ECHO_CANCEL=false`.
 
 **Privacy:** SARAS never stores photos. For faces it saves only a list of numbers (a "face fingerprint")
 in `data/faces.json` on the Pi. Delete that file to forget everyone. Photos are sent to the AI only when

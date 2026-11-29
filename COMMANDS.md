@@ -61,6 +61,19 @@ Check temperature and health, then turn on auto-start:
 ./scripts/install_service.sh                # SARAS starts every time the Pi turns on
 ```
 
+## Motors (wheels)
+
+The motors use the same wiring as `motor_test_v2.py` (left: GPIO12/23/24, right: GPIO13/5/6).
+Test the wiring first: `python3 motor_test_v2.py`.
+SARAS needs the Pi's GPIO libraries inside its `.venv`. If you set up SARAS before this change, run once:
+```bash
+sudo apt install -y python3-gpiozero python3-lgpio
+sed -i 's/include-system-site-packages = false/include-system-site-packages = true/' .venv/pyvenv.cfg
+```
+Say (after "Hey SARAS"): "move forward", "go back", "turn left", "turn right", "stop moving",
+"आगे चलो", "पीछे जाओ", "बाएँ मुड़ो", "दाएँ मुड़ो", "रुक जाओ". Each move stops by itself after 2 seconds.
+Speed and timing: `MOTOR_SPEED`, `MOTOR_SECONDS` in `.env`.
+
 ## Every day
 
 | What | Command |
@@ -84,6 +97,8 @@ Check temperature and health, then turn on auto-start:
 | "My brain needs a short break" | Free Groq limit reached: wait a few seconds. Add a `GEMINI_API_KEY`. |
 | "My camera isn't working" | `ls /dev/video*`, then try `CAMERA_INDEX=1` in `.env` |
 | Doesn't recognise a face | Good light, look straight at the camera, say "remember my face, I'm ..." again |
+| SARAS stops talking by itself | `BARGE_IN_SENSITIVITY=3.5` in `.env` (or `BARGE_IN=false`) |
+| Hard to interrupt SARAS | Move the speaker away from the mic; `BARGE_IN_SENSITIVITY=2`. Or try echo cancellation (experimental): `./scripts/enable_echo_cancel.sh`, then `ECHO_CANCEL=true` in `.env` (undo: `./scripts/enable_echo_cancel.sh off`) |
 | "Model not found" | Pick a model at console.groq.com/docs/models, set `GROQ_CHAT_MODEL` in `.env` |
 | Spotify not playing | "SARAS" must appear as a device in the Spotify app; the account must be Premium |
 | Pi hot / `pi_check` warnings | Heatsink + fan case, and the official 5V 3A power supply |

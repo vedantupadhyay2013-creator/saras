@@ -28,7 +28,10 @@ def main():
     for d in devices:
         print(f"  - {d['name']} ({d['type']})")
     if not devices:
-        print("  (none - open the Spotify app, or start raspotify on the Pi)")
+        print("  (none)")
+        print("  -> On your phone's Spotify app (same Wi-Fi as the Pi), tap the devices icon")
+        print("     and pick 'SARAS' once, play any song, then run this again.")
+        print("  -> Still nothing? On the Pi run: systemctl status raspotify")
     print(f"\nToken saved to {config.SPOTIFY_CACHE}")
 
 

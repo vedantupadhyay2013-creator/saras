@@ -10,6 +10,10 @@ is already being turned into audio, so there are no gaps.
 import queue
 import re
 import threading
+import time
+from collections import deque
+
+import numpy as np
 
 from . import config
 from .audio import AudioOut
@@ -85,6 +89,10 @@ class Speaker:
         self._finished.set()
         self._stop = threading.Event()
         self._out = None
+        # Loudness timeline of what SARAS plays: (time it comes out of the speaker, loudness).
+        # Used to tell SARAS's own echo apart from a person talking over it.
+        self.played = deque(maxlen=600)
+        self._clock = 0.0
         threading.Thread(target=self._worker, daemon=True).start()
 
     # ---- public API ----
@@ -105,8 +113,36 @@ class Speaker:
         self.end_reply()
         self.wait()
 
-    def wait(self):
-        self._finished.wait()
+    def wait(self, timeout=None):
+        """Wait until SARAS finished talking. Returns False on timeout."""
+        return self._finished.wait(timeout)
+
+    def _remember_loudness(self, pcm):
+        """Note when each 32 ms piece of this audio will come out of the speaker."""
+        samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
+        step = int(self.sample_rate * 0.032)
+        t = max(self._clock, time.time())
+        for i in range(0, len(samples), step):
+            block = samples[i:i + step]
+            self.played.append((t, float(np.sqrt(np.mean(block ** 2)))))
+            t += len(block) / self.sample_rate
+        self._clock = t
+
+    def level_at(self, t):
+        """Loudness of what came out of the speaker at time t (0 if silent)."""
+        for start, lvl in reversed(self.played):
+            if start <= t:
+                return lvl if t - start < 0.04 else 0.0
+        return 0.0
+
+    def expected_echo(self, now, before=0.45, after=0.15):
+        """How loud SARAS's own voice is around time `now` (allowing for speaker delay)."""
+        return max((lvl for t, lvl in self.played if now - before <= t <= now + after), default=0.0)
+
+    @property
+    def talking(self):
+        """True while sound is actually coming out of the speaker."""
+        return self._out is not None
 
     def stop(self):
         """Stop talking right now (throws away everything queued)."""
@@ -142,12 +178,14 @@ class Speaker:
             voice = self.voice_hi if is_hindi(item) else self.voice_en
             if self._out is None:
                 self._out = AudioOut(self.sample_rate)
+                self._clock = time.time() + 0.05
                 if self.on_start:
                     self.on_start()
             try:
                 for pcm in _synthesize(voice, item):
                     if self._stop.is_set():
                         break
+                    self._remember_loudness(pcm)
                     self._out.write(pcm)
             except Exception as e:  # never let one bad sentence crash SARAS
                 print(f"[tts] Could not speak '{item}': {e}")

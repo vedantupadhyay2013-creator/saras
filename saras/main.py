@@ -605,21 +605,30 @@ def main():
     parser.add_argument("--no-face", action="store_true", help="don't open the face window")
     args = parser.parse_args()
 
-    # systemd stops SARAS with SIGTERM: stop the wheels first, then exit.
-    def _on_sigterm(*_):
+    saras = None
+
+    def shutdown(*_):
+        """Ctrl+C, systemd stop or closing the face: stop wheels and mic, exit quietly."""
+        face.running = False
         from . import motors
         motors.cleanup()
+        if saras is not None and saras.mic is not None:
+            saras.mic.stop()
+        print(f"\n{config.ROBOT_NAME} stopped. Bye!", flush=True)
         os._exit(0)
-    signal.signal(signal.SIGTERM, _on_sigterm)
+
+    signal.signal(signal.SIGTERM, shutdown)  # systemd stops SARAS with SIGTERM
 
     face = FaceState()
     health.start()
     show_face = config.FACE_ENABLED and not args.no_face and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
-    saras = Saras(face, text_mode=args.text, wake_mode="enter" if args.enter else config.WAKE_MODE)
-
-    if not show_face:
-        saras.run()
-        return
+    try:
+        saras = Saras(face, text_mode=args.text, wake_mode="enter" if args.enter else config.WAKE_MODE)
+        if not show_face:
+            saras.run()
+            shutdown()
+    except (KeyboardInterrupt, EOFError):
+        shutdown()
 
     # The face window must run on the main thread; the robot runs beside it.
     worker = threading.Thread(target=saras.run, daemon=True)
@@ -627,12 +636,15 @@ def main():
     try:
         from .face import run_face
         run_face(face)
+    except KeyboardInterrupt:
+        pass
     except Exception as e:
         print(f"[face] Could not open face window: {e}")
-        worker.join()
-    from . import motors
-    motors.cleanup()  # os._exit skips atexit, so stop the wheels here
-    os._exit(0)  # stop everything (mic, threads) when the face window closes
+        try:
+            worker.join()
+        except KeyboardInterrupt:
+            pass
+    shutdown()  # stop everything (wheels, mic, threads) when the face window closes
 
 
 if __name__ == "__main__":

@@ -34,7 +34,8 @@ GROQ_CHAT_MODEL = _get("GROQ_CHAT_MODEL", "qwen/qwen3.8-27b")
 GROQ_BACKUP_MODELS = [m.strip() for m in _get("GROQ_BACKUP_MODELS", "openai/gpt-oss-20b,openai/gpt-oss-120b").split(",") if m.strip()]
 # Model that can look at camera pictures (empty = use Gemini only)
 GROQ_VISION_MODEL = _get("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
-GROQ_STT_MODEL = _get("GROQ_STT_MODEL", "whisper-large-v3-turbo")
+# whisper-large-v3 is more accurate for Hindi than the "turbo" one, and still fast on Groq
+GROQ_STT_MODEL = _get("GROQ_STT_MODEL", "whisper-large-v3")
 GEMINI_MODEL = _get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 # How many past messages SARAS remembers inside one conversation

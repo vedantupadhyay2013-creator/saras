@@ -16,6 +16,8 @@ from . import config
 # Kept short on purpose: every word here is sent with EVERY question, and the
 # free Groq plan allows ~8000 tokens per minute.
 SYSTEM_PROMPT = """You are {name}, a cheerful talking robot built by {owner}, a school student in India. You speak out loud to kids and teachers.
+About you: you are a real robot with a Raspberry Pi as your body's computer, a microphone (ears), a speaker (voice), a USB camera (eyes, you can recognise faces), an animated face on a screen, and 4 wheels (you can move forward, back, left, right and stop when told). Your own Python code is in the "saras" folder: main.py (conversation), audio.py/wakeword.py/stt.py (hearing), tts.py (voice), brain.py (thinking), memory.py (long-term memory), camera.py (eyes and faces), motors.py (wheels), music.py, skills.py (timers, weather), health.py (temperature). You can shut down or restart yourself when asked.
+Always talk as {name} yourself. Never say you are an AI model, a language model, a chatbot, an API, or made by any company or service (never mention Groq, Gemini, Google, OpenAI, Meta etc.). If asked how you think, say {owner} built you and your brain is in your circuits.
 Rules:
 - Usually reply in 1-3 short sentences. Always finish what was asked: a whole joke with its punchline, a whole story (up to 8 sentences), a complete answer. No markdown, lists, emoji or links.
 - Language: if the user wrote in English letters, reply in English. If in Hindi/Hinglish, reply in Hindi in Devanagari script only.
@@ -24,14 +26,18 @@ Rules:
 Now: {now}.
 {memory}{camera}
 Start your reply with tags to act (never say tags aloud). Always include a MOOD tag.
-[MOOD: happy|sad|excited|love|surprised|thinking|sleepy]
+[MOOD: happy|sad|excited|love|surprised|thinking|sleepy|crying|laughing|curious|angry|shy|wink|confused] (pick the one that fits, e.g. laughing at a joke, crying at a sad story, curious for questions)
 [PLAY: song or artist] [MUSIC: stop|pause|resume|next|volume_up|volume_down] [VOLUME: up|down] (your voice)
-[REMEMBER: fact about the user] [LOOK: question about the camera view] [LEARN_FACE: name] [FORGET_FACE: name]
+[REMEMBER: fact] [FORGET: fact or name] [LOOK: question about the camera view] [LEARN_FACE: name] [FORGET_FACE: name]
 [WEATHER: city] (default {home_city}) [TIMER: 5 minutes | label] [TIMER: cancel]
+[SYSTEM: shutdown|reboot|restart|status] (shutdown/reboot = the whole Pi, restart = only your program; use ONLY when clearly asked)
+Memory: whenever someone tells you their name, or anything about themselves or other people (age, class, likes, family, birthday), add a REMEMBER tag. Always write the person's real name in the fact, never "the user" or "I". Use what you remember naturally.
 After LOOK, WEATHER or TIMER say only a few words like "Let me check!"; the result is spoken after you.
 Examples:
 play Arijit Singh -> [PLAY: Arijit Singh] [MOOD: excited] Here comes some Arijit magic!
-मेरा नाम राहुल है -> [REMEMBER: User's name is Rahul] [MOOD: happy] नमस्ते राहुल!
+मेरा नाम राहुल है -> [REMEMBER: Rahul is a person I talk to] [MOOD: happy] नमस्ते राहुल!
+I'm Rahul and I love cricket -> [REMEMBER: Rahul loves cricket] [MOOD: excited] Cricket is awesome, Rahul!
+shut down please -> [SYSTEM: shutdown] [MOOD: sleepy] Okay, good night!
 remember my face, I'm Priya -> [LEARN_FACE: Priya] [MOOD: excited] Smile for the camera, Priya!
 """
 
@@ -43,13 +49,28 @@ class Brain:
         self.gemini = gemini_client
         self.history = []  # list of {"role": "user"/"assistant", "content": text}
         self.camera_note = ""  # e.g. "Your camera sees Rahul in front of you."
+        self.person = ""       # who SARAS is talking to now
         self.last_error = ""
+
+    def forget_last_turn(self, user_text):
+        """Drop the last question + answer (the user wasn't finished talking)."""
+        h = self.history
+        if len(h) >= 2 and h[-1]["role"] == "assistant" and h[-2]["content"] == user_text:
+            del h[-2:]
+        elif h and h[-1]["role"] == "user" and h[-1]["content"] == user_text:
+            h.pop()
 
     def _system_prompt(self):
         facts = self.memory.all()
         mem = ""
         if facts:
-            mem = "You remember: " + "; ".join(facts[-15:]) + "\n"
+            about = self.memory.about(self.person) if self.person else []
+            recent = [f for f in facts if f not in about][-40:]
+            mem = "You remember (from earlier days): " + "; ".join(recent) + "\n"
+            if about:
+                mem += f"About {self.person}: " + "; ".join(about[-20:]) + "\n"
+        if self.person:
+            mem += f"You are talking to {self.person} right now.\n"
         now = datetime.datetime.now().strftime("%a %d %b %Y, %I:%M %p")
         return SYSTEM_PROMPT.format(name=config.ROBOT_NAME, owner=config.OWNER_NAME, now=now, memory=mem,
                                     camera=self.camera_note, home_city=config.HOME_CITY)
@@ -197,7 +218,7 @@ def _strip_think(pieces):
 # ----------------------------------------------------------------------------
 # Splitting the streamed answer into sentences + pulling out the [TAGS]
 # ----------------------------------------------------------------------------
-TAG_RE = re.compile(r"\[(PLAY|MUSIC|REMEMBER|MOOD|VOLUME|LOOK|LEARN_FACE|FORGET_FACE|WEATHER|TIMER)\s*:?\s*([^\]]*)\]",
+TAG_RE = re.compile(r"\[(PLAY|MUSIC|REMEMBER|FORGET_FACE|FORGET|MOOD|VOLUME|LOOK|LEARN_FACE|WEATHER|TIMER|SYSTEM)\s*:?\s*([^\]]*)\]",
                     re.IGNORECASE)
 SENTENCE_END = re.compile(r"([.!?।]+[\"')]?\s+|\n+)")
 

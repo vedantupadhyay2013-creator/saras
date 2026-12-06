@@ -25,11 +25,11 @@ import threading
 
 from . import config, health
 
-HINDI_WAKE = {"सरस"}
+HINDI_WAKE = {"सरस", "सारस"}
 # Everyday Hindi words, especially ones that sound like "सरस". They give the
 # recognizer something else to choose, so normal speech isn't heard as "सरस".
 HINDI_DECOYS = """
-सर से सरसों सारा सारी सारस सब रस सस्ता सर्दी सरकार सरल सैर सौ सात साथ सवाल सपना
+सर से सरसों सारा सारी सब रस सस्ता सर्दी सरकार सरल सैर सौ सात साथ सवाल सपना
 समय सच हम तुम आप मैं वह यह है हैं था थी थे हो क्या कैसे कहाँ कब क्यों कौन नहीं
 हाँ और या पर में को का की के ने भी तो ही अब फिर आज कल अभी यहाँ वहाँ बहुत थोड़ा
 अच्छा बुरा बड़ा छोटा नया पुराना लड़का लड़की बच्चा दोस्त भाई बहन माँ पापा घर
@@ -46,7 +46,12 @@ ENGLISH_WORDS = [
     "saras", "sarus", "sorus", "sarras", "cyrus", "sirus", "serus",
     "sarah's", "sara's", "sarahs", "sarah us", "sara us", "sarah as", "sara as",
     "sir us", "sir as", "said us", "hey sarah", "hi sarah", "okay sarah", "hello sarah",
+    "saurus", "sarous", "surus", "cirrus", "sirrus", "serous", "sorry us", "hey sara", "hey cyrus",
+    "hey saras", "hi saras", "a saras", "the saras",
 ]
+if config.WAKE_WORD == "hey":  # just "Hey" wakes SARAS
+    HINDI_WAKE = HINDI_WAKE | {"हे"}
+    ENGLISH_WORDS = ENGLISH_WORDS + ["hey", "hay", "hey hey"]
 ENGLISH_PATTERN = re.compile("|".join(rf"\b{re.escape(w)}\b" for w in ENGLISH_WORDS))
 
 

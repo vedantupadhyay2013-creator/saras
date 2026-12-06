@@ -41,7 +41,13 @@ CONFIRM = {
     "volume_up": ("Louder!", "आवाज़ बढ़ा दी।"),
     "volume_down": ("A bit softer.", "आवाज़ कम कर दी।"),
 }
-MOODS = {"happy", "sad", "excited", "love", "surprised", "thinking", "sleepy", "neutral"}
+MOODS = {"happy", "sad", "excited", "love", "surprised", "thinking", "sleepy", "neutral",
+         "crying", "laughing", "curious", "angry", "shy", "wink", "confused"}
+# Saying one of these ends the chat (SARAS goes back to waiting for "Hey")
+BYE_RE = re.compile(r"^(ok(ay)?[ ,]+)?(bye|bye bye|goodbye|good night|go to sleep|sleep now|that'?s all|stop listening|बाय|बाय बाय|सो जाओ|अलविदा|बस इतना ही)([ ,]+(saras|सरस))?[\s.!।]*$", re.I)
+# Things speech-to-text invents from background noise (ignored)
+JUNK_TEXT = {"you", "thank you for watching", "thanks for watching", "please subscribe", "subtitles by",
+             "music", "applause", "uh", "um", "hmm", "ah", "oh", "the", "a", "so", "okay okay"}
 # "Stop talking" words: SARAS just goes quiet
 QUIET_RE = re.compile(r"^(ok(ay)? )?(stop|wait|enough|quiet|be quiet|shut up|stop talking|hold on|ruko|bas|chup|"
                       r"रुको|बस|चुप|चुप हो जाओ|बस करो|रुक जाओ|ठीक है बस)( (it|please|saras|सरस))?[.!।]*$", re.I)
@@ -88,6 +94,7 @@ class Saras:
 
         self.timers = skills.Timers()
         from . import motors
+        from . import gamepad; gamepad.start()
         motors.init()  # set the wheel pins to "off" right away (no twitching)
         self.camera = self.faces = None
         self.photo = None          # latest webcam photo
@@ -143,16 +150,36 @@ class Saras:
         SARAS's own echo, SARAS stops and listens."""
         from .audio import BargeInDetector
         detector = None
-        self.mic.clear()
+        recent = deque(maxlen=15)  # last ~0.5 s, so the start of their words isn't lost
+        loud, spoke = 0, False
         while not stop.is_set():
             try:
                 chunk = self.mic.read(timeout=0.1)
             except queue.Empty:
                 continue
-            if not self.speaker.talking:  # silence between replies: learn the room's background noise
+            if not self.speaker.talking:
                 detector = None
-                self.mic.track_noise(chunk)
+                level = self.mic.loudness(chunk)
+                if spoke:  # gap between sentences: just learn the room's noise
+                    if level < self.mic.noise_level * 2:
+                        self.mic.track_noise(chunk)
+                    continue
+                # SARAS is still thinking: if the user keeps talking, stop and listen to the rest
+                recent.append(chunk)
+                if level > max(self.mic.noise_level * 3, 600):
+                    loud += 1
+                else:
+                    loud = 0
+                    self.mic.track_noise(chunk)
+                if loud >= 6:
+                    print("[barge-in] You kept talking - SARAS listens to the rest")
+                    self.interrupt_audio = list(recent)
+                    self.interrupted.set()
+                    self.speaker.stop()
+                    self.face.set(state="listening", subtitle="")
+                    return
                 continue
+            spoke = True
             if detector is None:
                 detector = BargeInDetector(self.mic.noise_level, self.speaker, self.room)
             if detector.feed(chunk, self.mic.loudness(chunk)):
@@ -166,11 +193,16 @@ class Saras:
     def respond(self, user_text):
         """Answer one thing the user said."""
         hindi = is_hindi(user_text)
+        self.last_hindi = hindi
         self.interrupted.clear()
         self.interrupt_audio = None
 
         # 0) "Stop / chup / bas" = just be quiet (or stop the music if it was playing)
         if QUIET_RE.match(user_text.strip()):
+            from . import motors
+            if motors.is_moving():  # "stop" / "ruko" / "bas" also stops the wheels
+                motors.stop()
+                print("[motor] STOP (voice)")
             if self.music._ducked:
                 self.music.stop()
                 self.music._ducked = False
@@ -233,6 +265,8 @@ class Saras:
                     self.face.set(mood=value.lower())
                 elif kind == "REMEMBER":
                     self.memory.add(value)
+                elif kind == "FORGET":
+                    self.memory.forget(value)
                 else:
                     later.append((kind, value))
             for sentence in sentences:
@@ -289,6 +323,49 @@ class Saras:
         elif kind == "FORGET_FACE":
             if self.faces and self.faces.ok and self.faces.forget(value):
                 print(f"[faces] Forgot {value}")
+        elif kind == "SYSTEM":
+            self.system_command(value.strip().lower(), hindi)
+
+    def system_command(self, what, hindi):
+        """SARAS controls its own Pi: shutdown, reboot, restart itself, status."""
+        import subprocess
+        from . import motors
+        if what in ("status", "health", "info"):
+            temp = health.guard.temp if health.guard else None
+            try:
+                up = int(float(open("/proc/uptime").read().split()[0]) // 60)
+            except Exception:
+                up = None
+            try:
+                ip = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=3).stdout.split()[0]
+            except Exception:
+                ip = ""
+            parts = []
+            if temp:
+                parts.append(f"my brain is at {temp:.0f} degrees")
+            if up is not None:
+                parts.append(f"I've been awake for {up // 60} hours {up % 60} minutes")
+            if ip:
+                parts.append(f"my address is {ip}")
+            self.say(("All good! " + ", ".join(parts) + ".") if parts else "I'm feeling fine!")
+            return
+        if what in ("restart", "restart yourself", "restart program"):
+            print("[system] Restarting SARAS program")
+            motors.cleanup()
+            self.speaker.wait(5)
+            os.execv(sys.executable, [sys.executable, "-m", "saras.main", *sys.argv[1:]])
+        if what in ("shutdown", "shut down", "poweroff", "power off", "reboot"):
+            if not config.ALLOW_POWER_COMMANDS:
+                self.say("मुझे यह करने की अनुमति नहीं है।" if hindi else "Sorry, I'm not allowed to do that.")
+                return
+            cmd = ["sudo", "-n", "reboot"] if what == "reboot" else ["sudo", "-n", "shutdown", "-h", "now"]
+            print(f"[system] Running: {' '.join(cmd)}")
+            motors.cleanup()
+            self.speaker.wait(5)
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            if result.returncode != 0:
+                print(f"[system] Failed: {result.stderr.strip()}")
+                self.say("मैं खुद को बंद नहीं कर पाया।" if hindi else "Hmm, I couldn't do that. I need sudo permission.")
 
     def do_skill(self, skill, value, hindi=False, quiet=False):
         """Execute an instant SARAS skill."""
@@ -382,6 +459,8 @@ class Saras:
             if self.faces.learn(name, self.take_photo()):
                 self.face.set(mood="love")
                 self.last_seen[name.strip().title()] = time.time()
+                self.brain.person = name.strip().title()
+                self.memory.add(f"{name.strip().title()} is a person I know (I learned their face)")
                 self.say(f"हो गया! अब मैं {name} को पहचान लूँगा।" if hindi else f"Got it! I'll remember your face, {name}.")
                 return
             time.sleep(0.3)
@@ -402,6 +481,7 @@ class Saras:
         if config.DEBUG:
             print(f"[camera] sees: {name!r} (similarity {score:.2f})")
         if name:
+            self.brain.person = name
             fresh = time.time() - self.last_seen.get(name, 0) > 30 * 60
             self.last_seen[name] = time.time()
             self.brain.camera_note = (f"Your camera recognises {name} in front of you."
@@ -456,6 +536,14 @@ class Saras:
         text, source = self.stt.transcribe(pcm)
         if config.DEBUG:
             print(f"[time] speech-to-text ({source}) took {time.time() - t0:.2f}s")
+        # The name is not part of the question: "Saras, what is..." -> "what is..."
+        text = re.sub(r"^\s*(hey\s+|हे\s+)?(saras|sarus|sarah'?s|cyrus|सरस|सारस)\b[\s,.!?।]*", "", text or "", flags=re.I)
+        # Speech-to-text "hears" these in background noise. Treat them as silence.
+        junk = "".join(c for c in (text or "").lower() if c not in ".,!?।()[]-'♪").strip()
+        if not junk or junk in JUNK_TEXT or len(junk) < 2:
+            if text and config.DEBUG:
+                print(f"[listen] ignored noise: {text!r}")
+            return ""
         return text
 
     def wait_for_wake_word(self):
@@ -493,7 +581,7 @@ class Saras:
             if detector.heard():
                 return True
             now = time.time()
-            loud_flags.append(self.mic.loudness(chunk) > max(self.mic.noise_level * 1.8, 250))
+            loud_flags.append(self.mic.loudness(chunk) > max(self.mic.noise_level * 1.8, 150))
             # Speech = sound lasting ~0.1 s or more (3 of the last 5 chunks).
             # Short clicks/taps don't wake the recognizers.
             if sum(loud_flags) >= 3:
@@ -515,6 +603,44 @@ class Saras:
                 self.mic.track_noise(chunk)
             recent.append(chunk)
         return False
+
+    def sleep_countdown(self):
+        return ""  # sleep countdown turned off
+        """Nobody spoke: warn, show a countdown, and keep listening.
+        Returns what the user said, or '' if SARAS should go to sleep."""
+        hindi = getattr(self, "last_hindi", False)
+        secs = config.SLEEP_COUNTDOWN_SECONDS
+        self.interrupted.clear()  # mic stays on: talk over the warning and SARAS stops and listens
+        self.face.set(mood="sleepy")
+        self.say(f"अगर आप कुछ नहीं बोले, तो मैं {secs:g} सेकंड में सो जाऊँगा।" if hindi
+                 else f"I'll go to sleep in {secs:g} seconds if you don't say anything.")
+        self.face.set(mood="happy")
+        if self.interrupted.is_set():  # they started talking during the warning
+            self.interrupted.clear()
+            text = self.listen(start_timeout=4.0)
+            if text:
+                return text
+        else:
+            self.after_speaking()
+            time.sleep(0.3)   # let the last echo of SARAS's voice die away
+            self.mic.clear()
+        self.face.countdown(secs)
+        deadline = time.time() + secs
+        text = ""
+        while not text and self.face.running and deadline - time.time() > 1.0:
+            text = self.listen(start_timeout=deadline - time.time())
+        self.face.countdown(0)
+        if not text:
+            self.mic.muted = True
+            self.face.set(mood="sleepy")
+            self.say("ठीक है, मैं सो रहा हूँ। जगाने के लिए हे सरस बोलो!" if hindi
+                     else f"Okay, going to sleep. Say hey {config.ROBOT_NAME} to wake me up!")
+            self.face.set(state="sleeping")
+            time.sleep(2)
+            self.face.set(state="idle", mood="happy")
+            self.mic.muted = False
+            self.after_speaking()
+        return text
 
     def after_speaking(self):
         """Stop the mic from hearing SARAS's own voice still echoing."""
@@ -571,6 +697,7 @@ class Saras:
                 break
             self.music.duck()
             self.brain.camera_note = ""
+            self.brain.person = ""  # new conversation: the camera will say who it is
             threading.Thread(target=self.look_around, daemon=True).start()
             self.mic.muted = True
             beep()
@@ -578,20 +705,32 @@ class Saras:
             self.mic.clear()
 
             # Keep chatting until the user goes quiet for FOLLOW_UP_SECONDS
-            timeout = 6.0
+            timeout = config.FIRST_LISTEN_SECONDS
+            prev_text = ""  # what they said before they paused and kept talking
             while self.face.running:
+                deadline = time.time() + timeout
                 text = self.listen(start_timeout=timeout)
+                while not text and self.face.running and deadline - time.time() > 1.5:
+                    text = self.listen(start_timeout=deadline - time.time())
+                if prev_text and not (text and QUIET_RE.match(text.strip())):
+                    # They kept talking after a pause: answer everything together
+                    # (or, if it was only a noise, answer the first part again).
+                    self.brain.forget_last_turn(prev_text)
+                    text = f"{prev_text} {text}".strip()
+                prev_text = ""
                 if not text:
                     break
                 print(f"You: {text}")
                 self.face.set(subtitle=text)
                 self.mic.muted = not config.BARGE_IN  # with barge-in the mic stays on
+                asked_at = time.time()
                 self.safe_respond(text)
                 self.mic.muted = False
                 if self.interrupted.is_set():
                     # The user is already talking: keep their words, listen right away
                     self.interrupted.clear()
-                    timeout = 2.0
+                    prev_text = text  # they talked over the answer: add their new words and answer again
+                    timeout = 4.0
                     continue
                 self.after_speaking()
                 timeout = config.FOLLOW_UP_SECONDS

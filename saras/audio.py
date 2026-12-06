@@ -128,7 +128,7 @@ class Microphone:
         Returns raw 16-bit PCM bytes, or None if nobody spoke within
         `start_timeout` seconds.
         """
-        threshold = max(self.noise_level * 2.5, 500)
+        threshold = max(self.noise_level * 2.5, 450)
         pre_roll = deque(maxlen=10)  # keep ~0.3 s before speech starts
         frames = list(initial or [])
         speaking = bool(frames)
@@ -281,8 +281,8 @@ class AudioOut:
     """Plays raw 16-bit mono audio through `aplay`."""
 
     def __init__(self, sample_rate):
-        args, env = _device("speaker")
-        cmd = ["aplay", "-q", "-f", "S16_LE", "-r", str(sample_rate), "-c", "1", "-t", "raw", *args]
+        env = None
+        cmd = ["paplay", "--raw", "--format=s16le", "--rate", str(sample_rate), "--channels", "1"]
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
 
     def write(self, pcm):

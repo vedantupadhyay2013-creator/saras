@@ -38,7 +38,7 @@ GROQ_STT_MODEL = _get("GROQ_STT_MODEL", "whisper-large-v3-turbo")
 GEMINI_MODEL = _get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 # How many past messages SARAS remembers inside one conversation
-HISTORY_TURNS = int(_get("HISTORY_TURNS", "6"))
+HISTORY_TURNS = int(_get("HISTORY_TURNS", "10"))
 
 # ---------- Wake word ----------
 # "vosk"  = say "Hey SARAS" (works offline)
@@ -52,9 +52,12 @@ WAKE_ENGLISH = _bool("WAKE_ENGLISH", "true")
 # The Hindi listener picks from a small word list (much better at hearing
 # "सरस", fewer false wake-ups, ~6x less CPU). Set false to go back to free listening.
 WAKE_HINDI_GRAMMAR = _bool("WAKE_HINDI_GRAMMAR", "true")
+# Wake word: "hey" = just saying "Hey" wakes SARAS (and "Saras" still works too).
+# "saras" = only "Saras" / "Hey Saras" wakes it (fewer accidental wake-ups).
+WAKE_WORD = _get("WAKE_WORD", "hey").lower()
 # After SARAS replies, it keeps listening this many seconds for a follow-up
 # question, so you don't need to say "Hey SARAS" again.
-FOLLOW_UP_SECONDS = float(_get("FOLLOW_UP_SECONDS", "5"))
+FOLLOW_UP_SECONDS = float(_get("FOLLOW_UP_SECONDS", "120"))
 
 # ---------- Audio ----------
 # ALSA device names. Leave empty to use the system default.
@@ -63,8 +66,8 @@ MIC_DEVICE = _get("MIC_DEVICE")
 SPEAKER_DEVICE = _get("SPEAKER_DEVICE")
 SAMPLE_RATE = 16000  # microphone sample rate (speech models like 16 kHz)
 # Seconds of silence that mean "the user stopped talking"
-SILENCE_SECONDS = float(_get("SILENCE_SECONDS", "0.9"))
-MAX_RECORD_SECONDS = float(_get("MAX_RECORD_SECONDS", "12"))
+SILENCE_SECONDS = float(_get("SILENCE_SECONDS", "1.2"))
+MAX_RECORD_SECONDS = float(_get("MAX_RECORD_SECONDS", "45"))
 # Interrupt SARAS: start talking while SARAS speaks and it stops to listen.
 BARGE_IN = _bool("BARGE_IN", "true")
 # How much louder than SARAS's own echo your voice must be. Higher = harder to
@@ -131,4 +134,11 @@ MEMORY_FILE = ROOT / "data" / "memory.json"
 TEMP_WARM = float(_get("TEMP_WARM", "62"))
 TEMP_HOT = float(_get("TEMP_HOT", "68"))
 
+# After nobody talks, SARAS warns "going to sleep" and counts down this many seconds.
+SLEEP_COUNTDOWN_SECONDS = float(_get("SLEEP_COUNTDOWN_SECONDS", "30"))
+
 DEBUG = _bool("DEBUG", "false")
+# Let SARAS shut down / reboot the Pi when asked by voice (uses "sudo -n").
+ALLOW_POWER_COMMANDS = _bool("ALLOW_POWER_COMMANDS", "true")
+# How long SARAS waits for you to START talking right after "Hey SARAS".
+FIRST_LISTEN_SECONDS = float(_get("FIRST_LISTEN_SECONDS", "30"))

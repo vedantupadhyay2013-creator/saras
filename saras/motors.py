@@ -17,6 +17,8 @@ Needs gpiozero + lgpio (installed by scripts/setup_pi.sh). On a laptop
 without GPIO, motor commands just print a message.
 """
 import atexit
+import os
+import subprocess
 import threading
 import time
 
@@ -78,20 +80,34 @@ class _Robot:
     def __init__(self):
         self.left = _Motor(config.MOTOR_LEFT_PINS, config.MOTOR_INVERT_LEFT)
         self.right = _Motor(config.MOTOR_RIGHT_PINS, config.MOTOR_INVERT_RIGHT)
+        import os
+        self.rear = []
+        if os.getenv("MOTOR_REAR_ENABLED", "true").lower() not in ("0", "false", "no"):
+            rl = config._pins("MOTOR_REAR_LEFT_PINS", "17,27,22")
+            rr = config._pins("MOTOR_REAR_RIGHT_PINS", "16,25,4")
+            inv_l = os.getenv("MOTOR_REAR_INVERT_LEFT", "false").lower() == "true"
+            inv_r = os.getenv("MOTOR_REAR_INVERT_RIGHT", "false").lower() == "true"
+            self.rear_left = _Motor(rl, inv_l)
+            self.rear_right = _Motor(rr, inv_r)
+            self.rear = [self.rear_left, self.rear_right]
+            print(f"[motor] Board 2 ready (rear left {rl}, rear right {rr})")
 
     def drive(self, left, right):
         self.left.drive(left)
         self.right.drive(right)
+        if self.rear:
+            self.rear_left.drive(left)
+            self.rear_right.drive(right)
 
     def stop(self):
-        self.left.brake()
-        self.right.brake()
+        for m in [self.left, self.right] + self.rear:
+            m.brake()
         time.sleep(0.05)
-        self.left.coast()
-        self.right.coast()
+        for m in [self.left, self.right] + self.rear:
+            m.coast()
 
     def close(self):
-        for m in (self.left, self.right):
+        for m in [self.left, self.right] + self.rear:
             try:
                 m.coast()
             except Exception:
@@ -108,6 +124,31 @@ _MOVES = {
 }
 
 
+_handed = False
+
+def _handoff_stop():
+    """If the controller-only service holds the wheels, stop it so SARAS can use them."""
+    global _handed
+    if os.getenv("SARAS_DRIVE_SERVICE") == "1":
+        return
+    try:
+        r = subprocess.run(["systemctl", "--user", "is-active", "saras-drive"],
+                           capture_output=True, text=True, timeout=5)
+        if r.stdout.strip() == "active":
+            subprocess.run(["systemctl", "--user", "stop", "saras-drive"], timeout=10)
+            _handed = True
+            time.sleep(0.5)
+    except Exception:
+        pass
+
+def _handoff_restart():
+    if _handed:
+        try:
+            subprocess.Popen(["systemctl", "--user", "start", "--no-block", "saras-drive"])
+        except Exception:
+            pass
+
+
 def init():
     """Set up the GPIO pins (all off). Safe to call many times.
     Returns True if the motors are ready."""
@@ -118,6 +159,7 @@ def init():
         if not config.MOTOR_ENABLED:
             _error = "turned off in .env (MOTOR_ENABLED=false)"
             return False
+        _handoff_stop()
         try:
             _robot = _Robot()
             _error = None
@@ -194,6 +236,26 @@ def move(command, seconds=None):
             return False
 
 
+def pad_drive(left, right):
+    global _timer, _moving
+    if not init():
+        return False
+    with _lock:
+        if _timer is not None:
+            _timer.cancel(); _timer = None
+        try:
+            _robot.drive(left, right)
+            _moving = "gamepad"
+            return True
+        except Exception as e:
+            print(f"[motor] Error: {e}"); stop(); return False
+
+
+def pad_stop():
+    if _moving == "gamepad" or _moving is None:
+        stop()
+
+
 def _auto_stop():
     stop()
     print("[motor] Auto stop")
@@ -207,6 +269,7 @@ def cleanup():
         if _robot is not None:
             _robot.close()
             _robot = None
+    _handoff_restart()
 
 
 atexit.register(cleanup)

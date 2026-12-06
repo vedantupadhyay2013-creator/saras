@@ -10,9 +10,10 @@ import json
 from . import config
 from .audio import pcm_to_wav
 
-# A hint that tells Whisper to expect Hindi/English mixed speech and to
-# write Hindi in Devanagari script (not Urdu).
-WHISPER_HINT = f"{config.ROBOT_NAME} से बात। Hello SARAS, गाना चलाओ, what is the time?"
+# A hint for Whisper: the names it should know, in both scripts, so Hindi is
+# written in Devanagari. Keep it to names only - whole example sentences here
+# get "copied" into what Whisper hears (e.g. "गाना चलाओ" turning up as "झालाओ").
+WHISPER_HINT = f"{config.ROBOT_NAME}, सरस, {config.OWNER_NAME}। नमस्ते।"
 
 
 class SpeechToText:
@@ -42,7 +43,7 @@ class SpeechToText:
             prompt=WHISPER_HINT,
             temperature=0.0,
         )
-        return _drop_hallucination(result.text)
+        return clean_transcript(result.text)
 
     def _gemini(self, wav, pcm):
         if not self.gemini:
@@ -57,7 +58,7 @@ class SpeechToText:
                 "or nothing if there is no speech.",
             ],
         )
-        return result.text or ""
+        return clean_transcript(result.text or "")
 
     def _vosk(self, wav, pcm):
         if not self.vosk_model:
@@ -70,10 +71,24 @@ class SpeechToText:
 
 # Whisper sometimes "hears" these phrases in silence or background noise.
 _HALLUCINATIONS = {
-    "thank you.", "thanks for watching!", "you", "bye.", ".",
-    "subtitles by the amara.org community", "धन्यवाद।",
+    "thank you.", "thank you", "thanks for watching!", "thanks for watching", "you", "bye.", "bye", ".",
+    "subtitles by the amara.org community", "धन्यवाद।", "धन्यवाद", "शुक्रिया", "शुक्रिया।",
+    "please subscribe", "like and subscribe", "सब्सक्राइब करें",
 }
 
 
-def _drop_hallucination(text):
-    return "" if text.strip().lower() in _HALLUCINATIONS else text
+def clean_transcript(text):
+    """Remove Whisper's known mistakes: phrases it invents in silence, and the
+    same sentence written twice in a row ("What are you doing? What are you doing?")."""
+    import re
+    text = (text or "").strip()
+    if text.lower().strip(" !") in _HALLUCINATIONS:
+        return ""
+    parts = re.split(r"(?<=[.?!।])\s+", text)
+    kept = []
+    for part in parts:
+        norm = re.sub(r"[^\w\s]", "", part.lower()).strip()
+        if kept and norm and norm == re.sub(r"[^\w\s]", "", kept[-1].lower()).strip():
+            continue  # exact repeat of the previous sentence
+        kept.append(part)
+    return " ".join(kept)

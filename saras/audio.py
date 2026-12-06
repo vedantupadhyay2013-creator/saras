@@ -67,13 +67,25 @@ class Microphone:
         self.muted = False  # True while SARAS is talking (so she doesn't hear herself)
         self.noise_level = 300.0  # background noise estimate, updated over time
         self.proc = None
+        self.stopping = False
         self._start()
         threading.Thread(target=self._reader, daemon=True).start()
 
     def _start(self):
         args, env = _device("mic")
         cmd = ["arecord", "-q", "-f", "S16_LE", "-r", str(config.SAMPLE_RATE), "-c", "1", "-t", "raw", *args]
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        # start_new_session: Ctrl+C goes to SARAS only, so the mic doesn't die
+        # first and print a scary "Microphone stopped" message.
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                                     start_new_session=True)
+
+    def stop(self):
+        """Turn the microphone off for good (when SARAS exits)."""
+        self.stopping = True
+        try:
+            self.proc.kill()
+        except Exception:
+            pass
 
     def ensure_running(self):
         if self.proc.poll() is not None:
@@ -84,6 +96,8 @@ class Microphone:
         while True:
             data = self.proc.stdout.read(CHUNK_BYTES)
             if not data:
+                if self.stopping:
+                    return
                 err = self.proc.stderr.read().decode(errors="ignore").strip()
                 print(f"[mic] Microphone stopped ({err or 'no data'}). Retrying in 2 s...")
                 time.sleep(2)

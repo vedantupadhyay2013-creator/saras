@@ -99,7 +99,13 @@ class _Robot:
             self.rear_left.drive(left)
             self.rear_right.drive(right)
 
+    def closed(self):
+        return any(getattr(d, "closed", False) for m in (self.left, self.right)
+                   for d in (m.enable, m.in_a, m.in_b))
+
     def stop(self):
+        if self.closed():   # pins already released (e.g. at exit): nothing to stop
+            return
         for m in [self.left, self.right] + self.rear:
             m.brake()
         time.sleep(0.05)
@@ -163,6 +169,8 @@ def init():
         try:
             _robot = _Robot()
             _error = None
+            # Registered after gpiozero, so it runs BEFORE gpiozero closes the pins at exit.
+            atexit.register(cleanup)
             print(f"[motor] Ready (left pins {config.MOTOR_LEFT_PINS}, right pins {config.MOTOR_RIGHT_PINS})")
             return True
         except Exception as e:
@@ -271,5 +279,3 @@ def cleanup():
             _robot = None
     _handoff_restart()
 
-
-atexit.register(cleanup)
